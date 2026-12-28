@@ -113,8 +113,9 @@ letters, digits, underscores or hyphens.
 - `POST /api/integration/v1/activities/:id/changes` accepts
   `{ expectedVersion, operations: [{ name, args }, ...] }`, using the
   activity version from detail and 1–50 native operations other than
-  `createActivity`. A batch applies in order, all-or-nothing, with one
-  version bump. Success is `200 { version }`.
+  `createActivity`. A batch applies in order, all-or-nothing, and the
+  version rises by one per operation. Success is `200 { version }`, the
+  activity's version after the batch.
 
 For a batch of only `setEta` and/or `setMiles` operations on one participant,
 you can instead send `{ participantId, expectedParticipantVersion, operations }`.

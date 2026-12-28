@@ -4,7 +4,7 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { MapView, MutationRegistry, recKey } from '@sync/core';
 import {
   ACTIVITY_ARCHIVE_ID, OrganizationSeed, SYSTEM_VIEWER, activityMutations, activityRegistry,
-  activitySummary, participantIdFor, siteActivityProjector,
+  activitySummary, currentParticipantStatus, participantIdFor, siteActivityProjector,
 } from '@sync/domain';
 import { Hub, PostgresStorage } from '@sync/server';
 import { CRT, RMR, activityArgs } from '../../packages/domain/__tests__/helpers';
@@ -399,7 +399,7 @@ pgTest('serializes duplicate writes, replays before stale checks, and rejects co
   expect((await read()).records).toContainEqual(expect.objectContaining({ id: BO, miles: 0 }));
 });
 
-pgTest('a native batch rolls back on rejection and commits successful operations in one version', async () => {
+pgTest('a native batch rolls back on rejection and commits successful operations together', async () => {
   const { api, key, mission, version, read } = await setup();
   await mission();
   const client = api((await key()).token);
@@ -412,7 +412,7 @@ pgTest('a native batch rolls back on rejection and commits successful operations
     miles(5),
     op('addParticipant', { personRef: 'kcsara:1', firstname: 'Avery', lastname: 'Lindqvist', status: 'responding', at }),
     op('assign', { participantId: ROWAN, target: { kind: 'team', id: 'team-one' }, at }));
-  expect(await (await client.change(changes)).json()).toEqual({ version: expectedVersion + 1 });
+  expect(await (await client.change(changes)).json()).toEqual({ version: expectedVersion + changes.operations.length });
   const { records } = await read();
   expect(records).toContainEqual(expect.objectContaining({ id: BO, miles: 5 }));
   expect(records).toContainEqual(expect.objectContaining({ type: 'participantStatus', participantId: participantIdFor('kcsara:1'), unitId: CRT.id, status: 'responding' }));
@@ -453,4 +453,44 @@ pgTest('T19: a participant precondition distinguishes unknown participants from 
   await error(await client.change({
     ...change, participantId: 'missing', operations: [op('setMiles', { participantId: 'missing', miles: 1 })],
   }, 'fixture-request-0003'), 404, 'not_found');
+});
+
+pgTest('a batch keeps the order of status changes made at the same time', async () => {
+  const { api, key, mission, version, read } = await setup();
+  const client = api((await key()).token);
+  for (let i = 0; i < 6; i++) {
+    const id = `mission-${i}`;
+    await mission(id);
+    const at = Date.now() - 1000;
+    const statuses = ['staging', 'clear'].map((status) => op('setParticipantStatus', { participantId: BO, status, at }));
+    const response = await client.change(batch(await version(id), ...statuses), `order-request-000${i}`, id);
+    expect(response.status).toBe(200);
+    const changed = await response.json();
+    expect(changed).toEqual({ version: await version(id) });
+    expect(currentParticipantStatus(new MapView(new Map((await read(id)).records.map((r) => [recKey(r), r]))), BO)?.status).toBe('clear');
+    const replay = await client.change(batch(changed.version - 2, ...statuses), `order-request-000${i}`, id);
+    expect(await replay.json()).toEqual(changed);
+  }
+});
+
+pgTest('a request key used to create an activity cannot be reused to change it', async () => {
+  const { api, key } = await setup();
+  const client = api((await key()).token);
+  const { activityId, version } = await (await client.create(createArgs('training'))).json();
+  await error(await client.change(batch(version, op('updateActivity', { title: 'Renamed' })), undefined, activityId), 409, 'idempotency_conflict');
+});
+
+pgTest('a webhook is retried, not finished, while the server still holds an older version than was committed', async () => {
+  const { signIn, issue, mission, organizations, members, access, hub, targets } = await setup();
+  await issue(await signIn(), 'read', 'review');
+  await mission();
+  const behind = Object.create(hub) as Hub;
+  behind.read = async (...args) => ({ ...(await hub.read(...args)), version: 1 });
+  const send = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
+  await deliverIntegrationWebhooks(organizations, members, behind, targets, access, send);
+  expect(send).not.toHaveBeenCalled();
+  await vi.waitFor(async () => {
+    await deliverIntegrationWebhooks(organizations, members, hub, targets, access, send);
+    expect(send).toHaveBeenCalledTimes(1);
+  }, { timeout: 6000, interval: 300 });
 });

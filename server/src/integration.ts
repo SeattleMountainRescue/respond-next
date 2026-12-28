@@ -149,7 +149,7 @@ export function integrationRoutes(hub: Hub, orgs: OrganizationStore, people: Peo
     const parsed = create.safeParse(input.body);
     if (!parsed.success) return c.json({ error: 'bad_args', message: parsed.error.issues[0]?.message }, 400);
     const site = c.get('site');
-    const requestId = fingerprint(['create', site.id, c.get('key').id, input.requestKey]);
+    const requestId = fingerprint([site.id, c.get('key').id, input.requestKey]);
     const activityId = `integration-${requestId}`;
     const result = await hub.submitIntegration(activityId, {
       viewer: viewerOf(c.get('session')), requestId, fingerprint: fingerprint(parsed.data.args), expectedVersion: 0, create: true,

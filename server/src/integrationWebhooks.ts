@@ -40,6 +40,8 @@ export async function deliverIntegrationWebhooks(
           const target = targets.get(job.targetId);
           if (!target || target.organizationId !== job.organizationId) throw new Error('Webhook target is not configured for the organization');
           const current = await hub.read(job.activityId, viewerOn(session, job.activityId));
+          // A commit whose acknowledgement was lost leaves this server a version behind until it reloads.
+          if (current.version > 0 && current.version < Number(job.version)) throw new Error('The activity is behind the queued version');
           if (current.version > 0 && current.view !== HIDDEN_VIEW && await organizations.integrationKey(job.keyId, job.organizationId)) {
             const body = JSON.stringify({ activityId: job.activityId, version: current.version, changedAt: Number(job.changedAt) });
             const timestamp = String(Math.floor(Date.now() / 1000));

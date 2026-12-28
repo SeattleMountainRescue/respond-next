@@ -316,7 +316,7 @@ export class ActivityActor {
         rejects.push({ t: 'reject', activityId: this.activityId, mutationId: m.id, reason: result.reason, message: result.message });
         continue;
       }
-      if (requestFingerprint === undefined || version === this.version) version += 1;
+      version += 1;
       const effects: LogEntry['effects'] = [];
       for (const [key, r] of result.writes) {
         const stamped = { ...r, version };

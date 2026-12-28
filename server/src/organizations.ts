@@ -603,6 +603,8 @@ export class OrganizationStore {
     const problem = problems(next, this.providers.stored, this.signIns.stored)[0];
     if (problem) return { ok: false, status: 400, error: problem };
     await this.transaction(async (db) => {
+      // Holds off a key being issued meanwhile, whose webhook would outlive the organization.
+      await db.query('SELECT 1 FROM organizations WHERE id = $1 FOR UPDATE', [id]);
       await db.query('DELETE FROM integration_webhooks WHERE key_id IN (SELECT id FROM integration_keys WHERE organization_id = $1)', [id]);
       await db.query('DELETE FROM organizations WHERE id = $1', [id]);
     });
