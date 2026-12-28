@@ -24,7 +24,7 @@ External visitors and ad hoc accounts cannot issue keys. Choose a scope:
   additional rights.
 
 Send the token in the `X-API-Key` header over HTTPS to that site's Respond
-hostname. Browser sessions do not authenticate integration requests. Copy the
+hostname. Browser sessions can read activities but not change them over HTTP. Copy the
 token at issuance; it is never shown again, and Respond stores only its hash.
 Keep it out of client-side code, URLs and source control. Key management and the
 integration API require PostgreSQL (`DATABASE_URL`).
@@ -53,22 +53,25 @@ an operator-approved target ID, not a URL. The admin equivalents are `GET
 
 ## Reads
 
-- `GET /api/integration/v1/activities` returns `200 { data: [...] }` with the
+These are the addresses Respond's own pages read; a key works in place of a
+signed-in browser.
+
+- `GET /api/activities` returns `200 { data: [...] }` with the
   site's visible archive summaries. Use `?open=true` for open activities or
   `?open=false` for closed activities. `?externalRef=...` matches the exact
   reference on any visible summary, including activities owned by partners.
   More than one result can match. The archive is an asynchronously refreshed
   snapshot, not a change or deletion feed. Use the detail version for writes.
-- `GET /api/integration/v1/activities/:id` returns
-  `200 { activityId, version, records }`. The records are the same projection
+- `GET /api/activities/:id` returns
+  `200 { activityId, version, view, records }`. The records are the same projection
   the issuer would see on that activity, including any activity-specific
   grant. Detail responses include an `ETag`; send it in `If-None-Match` to
   receive a bodyless `304` if the representation is unchanged.
 
-Closed activities remain readable. A removed activity returns
-`410 { error: "gone", removedAt }` only if the issuer would otherwise be able
-to see it. Missing or invisible activities return `404`; neither a `404` nor
-absence from the archive proves deletion.
+Closed activities remain readable. A removed activity is too, for those who
+could see it: its `activity` record has a `removedAt` time. Missing or
+invisible activities return `404`; neither a `404` nor absence from the
+archive proves deletion.
 
 ## Identifiers and times
 
@@ -82,7 +85,8 @@ absence from the archive proves deletion.
   `addParticipant`, which takes their `personRef` and also updates someone
   already there.
 - **Times** (`at`, `startTime`, `eta`) are epoch milliseconds. An `at` may be
-  at most two minutes ahead of Respond's clock.
+  at most two minutes ahead of Respond's clock, and an `eta` at most five
+  minutes behind it.
 - Statuses, kinds, modes and the shapes of `location` and `target` are in
   [schema.ts](../packages/domain/src/schema.ts).
 
@@ -123,12 +127,12 @@ Both POST routes require a `write` key, `Content-Type: application/json`,
 a body no larger than 16 KiB, and an `Idempotency-Key` of 16–128 ASCII
 letters, digits, underscores or hyphens.
 
-- `POST /api/integration/v1/activities` accepts `{ args }` using the native
+- `POST /api/activities` accepts `{ args }` using the native
   `createActivity` arguments. An optional `externalRef` links the activity to
   an external record. Success is `201 { activityId, version }`; the activity
   ID is derived from the request key, so replaying a create returns the same
   ID.
-- `POST /api/integration/v1/activities/:id/changes` accepts
+- `POST /api/activities/:id/changes` accepts
   `{ expectedVersion, operations: [{ name, args }, ...] }`, using the
   activity version from detail and 1–50 native operations other than
   `createActivity`. A batch applies in order, all-or-nothing, and the
@@ -181,7 +185,7 @@ change the intent, body or version, use a **new request key**.
 
 ### Examples
 
-Create a mission (`POST /api/integration/v1/activities`). This needs a person
+Create a mission (`POST /api/activities`). This needs a person
 who may create missions:
 
 ```json
@@ -191,7 +195,7 @@ who may create missions:
   "mapId": "", "startTime": 1798491600000, "mode": "full", "standbyOnly": false, "externalRef": "my-app-42" } }
 ```
 
-Sign a person in (`POST /api/integration/v1/activities/:id/changes`):
+Sign a person in (`POST /api/activities/:id/changes`):
 
 ```json
 { "expectedVersion": 7, "operations": [{ "name": "addParticipant", "args": {
@@ -220,7 +224,6 @@ Branch on the code, not the message.
 | 409 | `idempotency_conflict` | Use the original input to replay the committed write. Use a fresh request key only for a distinct write. |
 | 409 | `at_in_future`, `closed`, `exists`, `light_mode`, `not_member`, `standby_only`, `target_gone`, `unit_out`, `unit_step` | Read current state and correct the input or resolve the domain refusal before making a new write. For `at_in_future`, also check the sender's clock. |
 | 409 | `unknown_mutation`, other mutation rejection codes | Don't retry unchanged. Check the operation and server compatibility or resolve the cause reported in `message`. |
-| 410 | `gone` | The visible activity was removed; stop retrying it. |
 | 413 | `body_too_large` | Reduce the body. Splitting a batch makes each resulting request independently atomic. |
 | 415 | `expected_json` | Set `Content-Type: application/json` and send JSON. |
 | 500 | `internal`, or a generic server failure without an error code | Retry with backoff, keeping the same body and request key for writes. |

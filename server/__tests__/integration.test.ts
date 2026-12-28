@@ -18,7 +18,7 @@ import { SecretBox } from '../src/secrets';
 import { MemorySessionStore } from '../src/sessions';
 import { CRT_HOST, testSeed } from './helpers';
 
-const activities = '/api/integration/v1/activities';
+const activities = '/api/activities';
 const personalKeys = '/api/integration-keys';
 const adminKeys = `/api/admin/organizations/${CRT.id}/integration-keys`;
 const BO = participantIdFor('kcsara:3');
@@ -362,7 +362,7 @@ pgTest('lists only visible summaries, including partner-owned activities with a 
   expect(await (await client.get(`${activities}?externalRef=missing`)).json()).toEqual({ data: [] });
 });
 
-pgTest('revalidates detail and returns gone only to a site that can see the removed activity', async () => {
+pgTest('revalidates detail and says an activity was removed only to a site that can see the removed activity', async () => {
   const { api, key, issue, signIn, hub, mission, version } = await setup();
   await mission();
   const reader = api((await key(BO_EMAIL, 'read')).token);
@@ -381,8 +381,8 @@ pgTest('revalidates detail and returns gone only to a site that can see the remo
   const at = Date.now();
   await hub.pushAsSystem('mission', SYSTEM_VIEWER, [op('removeActivity', { at })]);
   const removed = await reader.detail('mission', { 'if-none-match': changed.headers.get('etag')! });
-  expect(removed.status).toBe(410);
-  expect(await removed.json()).toEqual({ error: 'gone', removedAt: at });
+  expect(removed.status).toBe(200);
+  expect((await removed.json()).records).toContainEqual(expect.objectContaining({ type: 'activity', removedAt: at }));
   await error(await outsider.detail(), 404, 'not_found');
 });
 
@@ -535,4 +535,25 @@ pgTest('says what is wrong with a request', async () => {
   await error(await client.create({ ...args, startTime: 1.8e18 }), 400, 'bad_args');
   await error(await client.create(createArgs('training'), 'short'), 400, 'invalid_idempotency_key');
   await error(await client.create({ ...createArgs('training'), description: 'x'.repeat(17_000) }), 413, 'body_too_large');
+});
+
+pgTest('refuses an ETA in the past, allowing for clock error, and a person without a name', async () => {
+  const { api, key, mission, version } = await setup();
+  await mission();
+  const client = api((await key()).token);
+  const eta = (at: number | null) => op('setEta', { participantId: BO, eta: at });
+  await error(await client.change(batch(await version(), eta(Date.now() - 10 * 60_000))), 400, 'bad_args', 'eta: must be in the future');
+  for (const [i, at] of [Date.now() - 60_000, Date.now() + 60 * 60_000, null].entries()) {
+    expect((await client.change(batch(await version(), eta(at)), `fixture-eta-000000${i}`)).status).toBe(200);
+  }
+  const unnamed = { personRef: 'kcsara:1', status: 'responding', at: Date.now() };
+  await error(await client.change(batch(await version(), op('addParticipant', { ...unnamed, lastname: 'Lindqvist' })), 'fixture-name-0001'), 400, 'bad_args', 'firstname: Required');
+  await error(await client.change(batch(await version(), op('addParticipant', { ...unnamed, firstname: 'Avery' })), 'fixture-name-0002'), 400, 'bad_args', 'lastname: Required');
+});
+
+pgTest('changes over HTTP need a key: a browser session is not enough', async () => {
+  const { signIn } = await setup();
+  const session = await signIn();
+  expect((await session(activities)).status).toBe(200);
+  await error(await session(activities, 'POST', { args: createArgs('training') }), 401, 'unauthorized');
 });

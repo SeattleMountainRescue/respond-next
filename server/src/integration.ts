@@ -2,8 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
-import { HIDDEN_VIEW, Rejection, type ReadView } from '@sync/core';
-import { ACTIVITY_ARCHIVE_ID, ACTIVITY_KINDS, currentUnitOf, findParticipantByPersonRef, getActivity, ownerOptions, participantIdFor, type ActivitySummaryRec, type ActivityUnitRec, type Organization } from '@sync/domain';
+import { Rejection, type ReadView } from '@sync/core';
+import { ACTIVITY_KINDS, currentUnitOf, findParticipantByPersonRef, getActivity, ownerOptions, participantIdFor, type ActivityUnitRec, type Organization } from '@sync/domain';
 import type { Hub } from '@sync/server';
 import { viewerOf, viewerOn, type AccessCache, type ActingPerson } from './access';
 import type { OrganizationStore } from './organizations';
@@ -52,7 +52,10 @@ const participantBatch = z.object({
 const nativeBatch = z.union([z.object({ expectedVersion: version, operations: z.array(operation).min(1).max(50) }).strict(), participantBatch]);
 const create = z.object({ args: activityArgs.required({ kind: true }) }).strict();
 
-function choices(orgs: OrganizationStore, site: Organization, view: ReadView) {
+/** How far back an ETA may be, to absorb clock error. */
+const MAX_PAST_ETA_MS = 5 * 60_000;
+
+function choices(orgs: OrganizationStore, site: Organization, view: ReadView, now: number) {
   const config = orgs.siteConfig(site, { devSignIn: false, buildId: 'integration' });
   const ownAndPartners = [config.organization, ...config.organization.partners];
   const stored = getActivity(view);
@@ -77,6 +80,7 @@ function choices(orgs: OrganizationStore, site: Organization, view: ReadView) {
       currentKind = kind;
       return { name, args: name === 'createActivity' ? { ...args, ownerOrgId: owner } : args };
     }
+    if (name === 'setEta' && typeof args.eta === 'number' && args.eta < now - MAX_PAST_ETA_MS) throw new Rejection('bad_args', 'eta: must be in the future');
     if (name !== 'addParticipant' && name !== 'setParticipantStatus' && name !== 'setUnitStatus') return { name, args };
     if ('unit' in args) throw new Rejection('bad_args', 'Send unitId rather than unit');
     const participantId = name === 'setParticipantStatus' ? args.participantId
@@ -98,8 +102,8 @@ function choices(orgs: OrganizationStore, site: Organization, view: ReadView) {
 }
 
 type Key = NonNullable<Awaited<ReturnType<OrganizationStore['integrationKey']>>>;
-type Env = { Variables: { site: Organization; key: Key; session: ActingPerson } };
-async function writeInput(c: Context<Env>) {
+export type KeyEnv = { Variables: { site: Organization; key: Key; person: ActingPerson } };
+async function writeInput(c: Context<KeyEnv>) {
   if (c.get('key').scope !== 'write') return { response: c.json({ error: 'forbidden_scope' }, 403) };
   const requestKey = c.req.header('idempotency-key');
   if (!requestKey || !/^[a-zA-Z0-9_-]{16,128}$/.test(requestKey)) return { response: c.json({ error: 'invalid_idempotency_key' }, 400) };
@@ -113,54 +117,36 @@ async function writeInput(c: Context<Env>) {
 }
 
 /** What a request is logged under, with the key's id readable so its changes can be found. Key ids are never reused, on any site. */
-const requestIdOf = (c: Context<Env>, requestKey: string) => `${c.get('key').id}:${requestKey}`;
+const requestIdOf = (c: Context<KeyEnv>, requestKey: string) => `${c.get('key').id}:${requestKey}`;
 
-export function integrationRoutes(hub: Hub, orgs: OrganizationStore, people: People, access: AccessCache) {
-  const routes = new Hono<Env>();
-  routes.use('*', async (c, next) => {
+/** Signs a request in by its API key (`X-API-Key`), as `signedIn` does by a session. */
+export function keyAuth(orgs: OrganizationStore, people: People, access: AccessCache) {
+  return async (c: Context<KeyEnv>, next: () => Promise<void>) => {
     c.header('Cache-Control', 'no-store');
-    if (!orgs.managesIntegrationKeys) return c.json({ error: 'not_found' }, 404);
     const token = c.req.header('x-api-key');
     const match = token?.match(/^(key-[0-9a-f]{32})\.[0-9a-f]{64}$/);
     const key = match?.[1] ? await orgs.integrationKey(match[1], c.get('site').id) : undefined;
     if (!token || !key || !timingSafeEqual(Buffer.from(key.sha256, 'hex'), Buffer.from(sha256(token), 'hex'))) return c.json({ error: 'unauthorized' }, 401);
-    let session: ActingPerson | undefined;
+    let person: ActingPerson | undefined;
     try {
-      session = await integrationSession(orgs, people, access, key);
+      person = await integrationSession(orgs, people, access, key);
     } catch {
       console.error('integration: member access unavailable for key', key.id);
       return c.json({ error: 'directory_unavailable' }, 503);
     }
-    if (!session) return c.json({ error: 'unauthorized' }, 401);
+    if (!person) return c.json({ error: 'unauthorized' }, 401);
     await orgs.markIntegrationKeyUsed(key.id, key.organizationId);
     c.set('key', key);
-    c.set('session', session);
+    c.set('person', person);
     await next();
-  });
-  routes.get('/activities', async (c) => {
-    const open = c.req.query('open');
-    if (open !== undefined && open !== 'true' && open !== 'false') return c.json({ error: 'bad_args', message: 'open must be true or false' }, 400);
-    const externalRef = c.req.query('externalRef');
-    const { records } = await hub.read(ACTIVITY_ARCHIVE_ID, viewerOf(c.get('session')));
-    const summaries = records.filter((r): r is ActivitySummaryRec => r.type === 'activitySummary');
-    return c.json({ data: summaries.filter((r) => (open === undefined || r.activity.closed === (open === 'false')) &&
-      (externalRef === undefined || r.externalRef === externalRef)) });
-  });
-  routes.get('/activities/:id', async (c) => {
-    const activityId = c.req.param('id');
-    if (!id.safeParse(activityId).success) return c.json({ error: 'not_found' }, 404);
-    const result = await hub.read(activityId, viewerOn(c.get('session'), activityId));
-    const activity = result.records.find((r) => r.type === 'activity');
-    if (!result.version || result.view === HIDDEN_VIEW || !activity) return c.json({ error: 'not_found' }, 404);
-    if (typeof activity.removedAt === 'number') return c.json({ error: 'gone', removedAt: activity.removedAt }, 410);
-    const data = { activityId, version: result.version, records: result.records };
-    const etag = `"${sha256(JSON.stringify(data))}"`;
-    c.header('ETag', etag);
-    if (c.req.header('if-none-match')?.split(',').some((tag) => ['*', etag].includes(tag.trim().replace(/^W\//, '')))) return c.body(null, 304);
-    return c.json(data);
-  });
+  };
+}
+
+/** Changes to activities over HTTP, under `/api/activities` with the reads. By API key only: the screens make theirs over the sync connection. */
+export function activityWrites(hub: Hub, orgs: OrganizationStore, auth: ReturnType<typeof keyAuth>) {
+  const routes = new Hono<KeyEnv>();
   const limited = bodyLimit({ maxSize: 16 * 1024, onError: (c) => c.json({ error: 'body_too_large' }, 413) });
-  routes.post('/activities', limited, async (c) => {
+  routes.post('/', auth, limited, async (c) => {
     const input = await writeInput(c);
     if ('response' in input) return input.response;
     const parsed = create.safeParse(input.body);
@@ -169,13 +155,13 @@ export function integrationRoutes(hub: Hub, orgs: OrganizationStore, people: Peo
     const requestId = requestIdOf(c, input.requestKey);
     const activityId = `integration-${sha256(requestId)}`;
     const result = await hub.submitIntegration(activityId, {
-      viewer: viewerOf(c.get('session')), requestId, fingerprint: fingerprint(parsed.data.args), expectedVersion: 0, create: true,
-      prepare: (view) => choices(orgs, site, view)('createActivity', parsed.data.args),
+      viewer: viewerOf(c.get('person')), requestId, fingerprint: fingerprint(parsed.data.args), expectedVersion: 0, create: true,
+      prepare: (view, now) => choices(orgs, site, view, now)('createActivity', parsed.data.args),
     });
     if ('version' in result) return c.json({ activityId, version: result.version }, 201);
     return c.json({ error: result.reason, message: result.message }, resultStatus(result.reason));
   });
-  routes.post('/activities/:id/changes', limited, async (c) => {
+  routes.post('/:id/changes', auth, limited, async (c) => {
     const input = await writeInput(c);
     if ('response' in input) return input.response;
     const activityId = c.req.param('id');
@@ -185,15 +171,15 @@ export function integrationRoutes(hub: Hub, orgs: OrganizationStore, people: Peo
     const batch = parsed.data;
     const site = c.get('site');
     const result = await hub.submitIntegration(activityId, {
-      viewer: viewerOn(c.get('session'), activityId), requestId: requestIdOf(c, input.requestKey),
+      viewer: viewerOn(c.get('person'), activityId), requestId: requestIdOf(c, input.requestKey),
       fingerprint: fingerprint(batch), expectedVersion: 'expectedVersion' in batch ? batch.expectedVersion : undefined,
-      prepare: (view) => {
+      prepare: (view, now) => {
         if ('expectedParticipantVersion' in batch) {
           const participant = view.get('participant', batch.participantId);
           if (!participant) throw new Rejection('not_found', 'That participant is no longer on this activity');
           if (participant.version !== batch.expectedParticipantVersion) throw new Rejection('stale_version', 'Read the participant before retrying');
         }
-        const normalize = choices(orgs, site, view);
+        const normalize = choices(orgs, site, view, now);
         return batch.operations.map(({ name, args }) => normalize(name, args));
       },
     });

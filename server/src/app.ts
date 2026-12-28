@@ -10,6 +10,7 @@ import {
   isValidPoint,
   type ActivitiesResponse,
   type ActivityResponse,
+  type ActivitySummaryRec,
   type AdminMemberProvidersResponse,
   type AdminOrganizationsResponse,
   type AdminSignInProvidersResponse,
@@ -22,14 +23,15 @@ import {
   type SiteAdminsResponse,
 } from '@sync/domain';
 import type { Hub } from '@sync/server';
-import { AccessCache, ACCESS_TTL_MS, tierOn, viewerOf, viewerOn, type Access } from './access';
+import { AccessCache, ACCESS_TTL_MS, tierOn, viewerOf, viewerOn, type Access, type ActingPerson } from './access';
 import type { GrantStore } from './grants';
 import type { LocationCatalog } from './locations';
 import type { MemberProviders } from './memberProviders';
 import type { GoogleSignIn, SignInStart } from './google';
 import { hasMaskable, iconSizeOf, iconSourceFor, IconRenderer } from './icons';
-import { integrationRoutes, newIntegrationCredential, NewIntegrationKey } from './integration';
+import { activityWrites, keyAuth, newIntegrationCredential, NewIntegrationKey, type KeyEnv } from './integration';
 import { bodyLimit } from 'hono/body-limit';
+import { etag } from 'hono/etag';
 import type { webhookTargets } from './integrationWebhooks';
 import { hostnameOf, MAX_KEYS_PER_PERSON, type OrganizationStore } from './organizations';
 import { deviceLabel, SESSION_COOKIE, sessionIdOf, TOUCH_AFTER_MS, ttlOf, type SessionData, type SessionStore } from './sessions';
@@ -75,7 +77,7 @@ export interface SyncAppOptions {
 /** A request's session: who they are, its public id, and what they may do now. */
 type Signed = SessionData & Access & { sessionId: string };
 
-type Env = { Variables: { site: Organization; session: Signed } };
+type Env = { Variables: { site: Organization; session: Signed; person: ActingPerson } & Pick<KeyEnv['Variables'], 'key'> };
 
 /** An open sync connection: the session it opened with, and how to close it. */
 interface Connection {
@@ -152,7 +154,6 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
     ...data,
     admin: orgs.isAdmin(data.email),
   });
-  app.route('/api/integration/v1', integrationRoutes(hub, orgs, people, access));
   /** Routes below it need a session. */
   const signedIn = async (c: Context<Env>, next: () => Promise<void>) => {
     const session = await sessionOf(c);
@@ -388,17 +389,29 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
 
   // Activities over HTTP, for reports and anyone else downloading them: every activity's summary,
   // from the archive, and one activity as the viewer sees it, once. A completed activity's page reads
-  // it this way rather than subscribing.
-  app.get('/api/activities', signedIn, async (c) => {
-    const { records } = await hub.read(ACTIVITY_ARCHIVE_ID, viewerOf(c.get('session')));
-    const data = records.filter((r) => r.type === 'activitySummary').map(({ version: _, ...summary }: Rec) => summary as unknown as ActivitiesResponse['data'][number]);
+  // it this way rather than subscribing. Other apps read them, and make changes, with an API key.
+  const withKey = keyAuth(orgs, people, access);
+  const reader = (c: Context<Env>, next: () => Promise<void>) =>
+    c.req.header('x-api-key') !== undefined
+      ? withKey(c as unknown as Context<KeyEnv>, next)
+      : signedIn(c, async () => {
+          c.set('person', c.get('session'));
+          await next();
+        });
+  app.route('/api/activities', activityWrites(hub, orgs, withKey));
+  app.get('/api/activities', reader, async (c) => {
+    const { open, externalRef } = c.req.query();
+    if (open !== undefined && open !== 'true' && open !== 'false') return c.json({ error: 'bad_args', message: 'open: must be true or false' }, 400);
+    const { records } = await hub.read(ACTIVITY_ARCHIVE_ID, viewerOf(c.get('person')));
+    const listed = records.filter((r): r is ActivitySummaryRec => r.type === 'activitySummary' && (open === undefined || (r as ActivitySummaryRec).activity.closed !== (open === 'true')) && (externalRef === undefined || r.externalRef === externalRef));
+    const data = listed.map(({ version: _, ...summary }: Rec) => summary as unknown as ActivitiesResponse['data'][number]);
     return c.json({ data } satisfies ActivitiesResponse);
   });
-  app.get('/api/activities/:activityId', signedIn, async (c) => {
+  app.get('/api/activities/:activityId', reader, etag(), async (c) => {
     const activityId = c.req.param('activityId')!;
     // The list and archive are scopes, not activities.
     if (activityId.startsWith('$')) return c.json({ error: 'not_found' }, 404);
-    const read = await hub.read(activityId, viewerOn(c.get('session'), activityId));
+    const read = await hub.read(activityId, viewerOn(c.get('person'), activityId));
     if (read.version === 0 || read.view === HIDDEN_VIEW) return c.json({ error: 'not_found' }, 404);
     return c.json({ activityId, ...read } satisfies ActivityResponse);
   });
