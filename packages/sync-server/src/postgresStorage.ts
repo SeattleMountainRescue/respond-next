@@ -1,6 +1,6 @@
 import pg from 'pg';
 import { recKey, type Rec } from '@sync/core';
-import { StorageConflictError, type CommitBatch, type ActivityStorage, type LogEntry, type StoredActivity } from './storage';
+import { CommitUnknownError, StorageConflictError, type CommitBatch, type ActivityStorage, type LogEntry, type StoredActivity } from './storage';
 
 // bigint columns come back as numbers rather than strings; versions and ids stay far below 2^53.
 const types = new pg.TypeOverrides();
@@ -100,7 +100,9 @@ export class PostgresStorage implements ActivityStorage {
     try {
       await db.query(begin);
       const result = await fn(db);
-      await db.query('COMMIT');
+      await db.query('COMMIT').catch((err) => {
+        throw new CommitUnknownError(err);
+      });
       return result;
     } catch (err) {
       await db.query('ROLLBACK').catch(() => {});
@@ -170,7 +172,7 @@ export class PostgresStorage implements ActivityStorage {
       if (latest && batch.version > batch.fromVersion && !activityId.startsWith('$')) {
         await db.query(
           `INSERT INTO integration_webhook_jobs AS jobs (key_id, activity_id, version, changed_at)
-           SELECT key_id, $1, $2, $3 FROM integration_webhooks FOR KEY SHARE
+           SELECT key_id, $1, $2, $3 FROM integration_webhooks ORDER BY key_id FOR KEY SHARE
            ON CONFLICT (key_id, activity_id) DO UPDATE
              SET version = greatest(jobs.version, excluded.version),
                  changed_at = greatest(jobs.changed_at, excluded.changed_at)`,

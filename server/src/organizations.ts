@@ -227,18 +227,24 @@ export class OrganizationStore {
         [id, organizationId, personRef ?? null],
       );
       if (result.rowCount !== 1) return;
-      await db.query('DELETE FROM integration_webhooks WHERE key_id = $1', [id]);
+      await this.dropWebhooks(db, [id]);
       revoked = true;
     });
     return revoked;
   }
 
-  /** Every key of theirs, on every site: the member directory no longer has them. */
+  /** Locked in the order a commit takes them in when it queues their jobs. */
+  private async dropWebhooks(db: pg.PoolClient, keyIds: string[]) {
+    await db.query('SELECT 1 FROM integration_webhooks WHERE key_id = ANY($1) ORDER BY key_id FOR UPDATE', [keyIds]);
+    await db.query('DELETE FROM integration_webhooks WHERE key_id = ANY($1)', [keyIds]);
+  }
+
+  /** Every key of theirs, on every site: the member directory no longer has them. Not when there's no directory to say so. */
   async revokePersonKeys(personRef: string) {
-    if (!this.pool) return;
+    if (!this.pool || !this.memberProvider(personRef.split(':')[0]!)) return;
     await this.transaction(async (db) => {
       const { rows } = await db.query<{ id: string }>('UPDATE integration_keys SET revoked_at = now() WHERE person_ref = $1 AND revoked_at IS NULL RETURNING id', [personRef]);
-      if (rows.length) await db.query('DELETE FROM integration_webhooks WHERE key_id = ANY($1)', [rows.map((r) => r.id)]);
+      if (rows.length) await this.dropWebhooks(db, rows.map((r) => r.id));
     });
   }
 
@@ -626,8 +632,8 @@ export class OrganizationStore {
       // Holds off a key being issued meanwhile, whose webhook would outlive the organization.
       await db.query('SELECT 1 FROM organizations WHERE id = $1 FOR UPDATE', [id]);
       // Keys before their webhooks, the order revoking one takes them in.
-      await db.query('SELECT 1 FROM integration_keys WHERE organization_id = $1 FOR UPDATE', [id]);
-      await db.query('DELETE FROM integration_webhooks WHERE key_id IN (SELECT id FROM integration_keys WHERE organization_id = $1)', [id]);
+      const keys = await db.query<{ id: string }>('SELECT id FROM integration_keys WHERE organization_id = $1 FOR UPDATE', [id]);
+      await this.dropWebhooks(db, keys.rows.map((k) => k.id));
       await db.query('DELETE FROM organizations WHERE id = $1', [id]);
     });
     this.orgs.delete(id);

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { encode, randomId, type ClientMessage, type Rec, type ServerMessage } from '@sync/core';
-import { Hub, MemoryStorage, PostgresStorage, StorageConflictError, type ActivityStorage, type HubConnection, type LogEntry } from '@sync/server';
+import { CommitUnknownError, Hub, MemoryStorage, PostgresStorage, StorageConflictError, type ActivityStorage, type HubConnection, type LogEntry } from '@sync/server';
 import { testProjector, testRegistry } from '../../sync-core/__tests__/testDomain';
 
 /**
@@ -115,9 +115,6 @@ describe.each(backends)('%s storage', (_name, makeBackend) => {
       prepare: () => ({ name: 'addPerson', args: { id: 'new', name: 'New' } }),
     };
     expect(await hub.submitIntegration('e1', request)).toEqual({ version: 2 });
-    const actor = await hub.actor('e1');
-    actor.stale = true;
-    expect(await actor.submitIntegration(request)).toEqual({ version: 2 });
     const restarted = makeHub();
     expect(await restarted.submitIntegration('e1', request)).toEqual({ version: 2 });
     expect(await restarted.submitIntegration('e1', { ...request, fingerprint: 'different' })).toMatchObject({ reason: 'idempotency_conflict' });
@@ -130,15 +127,47 @@ describe.each(backends)('%s storage', (_name, makeBackend) => {
     const lossy: ActivityStorage = Object.assign(Object.create(storage) as ActivityStorage, {
       commit: async (...args: Parameters<ActivityStorage['commit']>) => {
         await storage.commit(...args);
-        if (lose) throw new Error('connection lost');
+        if (lose) throw new CommitUnknownError(new Error('connection lost'));
       },
     });
     const hub = new Hub({ storage: lossy, registry: testRegistry, projector: testProjector, now: () => 1000 });
     const request = { viewer, create: true, requestId: 'lost-reply', fingerprint: 'original', prepare: () => ({ name: 'addPerson', args: { id: 'new', name: 'New' } }) };
-    await expect(hub.submitIntegration('e1', request)).rejects.toThrow('connection lost');
+    await expect(hub.submitIntegration('e1', request)).rejects.toBeInstanceOf(CommitUnknownError);
     lose = false;
     expect(await hub.submitIntegration('e1', request)).toEqual({ version: 1 });
     expect((await hub.read('e1', viewer)).version).toBe(1);
+  });
+
+  it('runs what was queued behind a commit of unknown outcome on the reloaded activity', async () => {
+    const viewer = { userId: 'system', tier: 'manage' };
+    let lose = false;
+    const lossy: ActivityStorage = Object.assign(Object.create(storage) as ActivityStorage, {
+      commit: async (...args: Parameters<ActivityStorage['commit']>) => {
+        await storage.commit(...args);
+        if (lose) {
+          lose = false;
+          throw new CommitUnknownError(new Error('connection lost'));
+        }
+      },
+    });
+    const hub = new Hub({ storage: lossy, registry: testRegistry, projector: testProjector, now: () => 1000 });
+    const add = (id: string) => [{ name: 'addPerson', args: { id, name: id } }];
+    await hub.pushAsSystem('e1', viewer, add('first'));
+    lose = true;
+    const lost = hub.pushAsSystem('e1', viewer, add('second'));
+    const queued = hub.pushAsSystem('e1', viewer, add('third'));
+    await expect(lost).rejects.toBeInstanceOf(CommitUnknownError);
+    await queued;
+    expect((await hub.read('e1', viewer)).records.map((r) => r.id).sort()).toEqual(['first', 'second', 'third']);
+  });
+
+  it('keeps everyone connected when a commit is refused outright', async () => {
+    const viewer = { userId: 'system', tier: 'manage' };
+    const refusing: ActivityStorage = Object.assign(Object.create(storage) as ActivityStorage, { commit: async () => { throw new Error('unsupported character'); } });
+    const hub = new Hub({ storage: refusing, registry: testRegistry, projector: testProjector, now: () => 1000 });
+    const actor = await hub.actor('e1');
+    await expect(hub.pushAsSystem('e1', viewer, [{ name: 'addPerson', args: { id: 'a', name: 'A' } }])).rejects.toThrow('unsupported character');
+    expect(actor.stale).toBe(false);
   });
 
   it('round-trips records, tombstones and the highest mutation id per client', async () => {

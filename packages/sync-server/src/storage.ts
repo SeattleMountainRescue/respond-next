@@ -19,6 +19,14 @@ export interface LogEntry {
   effects: { type: string; id: string; before?: Rec; after?: Rec }[];
 }
 
+/** The commit was sent but not answered: it may or may not have gone through. */
+export class CommitUnknownError extends Error {
+  constructor(cause: unknown) {
+    super('No answer to a commit', { cause });
+    this.name = 'CommitUnknownError';
+  }
+}
+
 export interface StoredActivity {
   version: number;
   /** Includes tombstones, so catch-up can send deletes. */

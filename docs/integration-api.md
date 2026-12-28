@@ -229,7 +229,7 @@ Branch on the code, not the message.
 There is no retry needed for a `200`, `201` or `304`. Errors outside the
 activity routes (for example, an unknown hostname) may not use these codes.
 The session-based key management routes answer with a sentence to show the
-person, not a code: `400` or `415` for invalid input, `403` when they can't
+person, not a code: `400`, `413` or `415` for invalid input, `401` when not signed in, `403` when they can't
 have a key, `404` without PostgreSQL or for a key that isn't active, `409` at
 ten working keys, and `503` when the directory isn't answering. Key issuance is not an
 idempotent activity write; if the response was lost, list your keys and

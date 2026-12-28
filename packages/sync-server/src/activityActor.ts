@@ -15,7 +15,7 @@ import {
   type Viewer,
   type WireMutation,
 } from '@sync/core';
-import { StorageConflictError, type ActivityStorage, type LogEntry } from './storage';
+import { CommitUnknownError, StorageConflictError, type ActivityStorage, type LogEntry } from './storage';
 
 /** The client id the server's own changes are logged under. */
 const SYSTEM_CLIENT = 'system';
@@ -154,7 +154,7 @@ export class ActivityActor {
 
   /** The activity as `viewer` sees it, once: what a subscription starts with, without the subscription. */
   read(viewer: Viewer): Promise<ActivityRead> {
-    return this.serial(() => {
+    return this.current(() => {
       const viewKey = this.deps.projector.viewKey(this.deps.projector.viewerIn?.(viewer, this.view, this.activityId) ?? viewer);
       return { version: this.version, view: viewKey, records: this.projectedRecords(viewKey) };
     });
@@ -180,7 +180,7 @@ export class ActivityActor {
    * `viewer`, through the same rules and log as a client's. Ids continue the 'system' client's sequence.
    */
   pushAsSystem(viewer: Viewer, changes: { name: string; v?: number; args: unknown }[]): Promise<void> {
-    return this.serial(async () => {
+    return this.current(async () => {
       let id = this.lastMutationIds.get(SYSTEM_CLIENT) ?? 0;
       const now = this.deps.now();
       const mutations: WireMutation[] = changes.map((c) => ({ id: ++id, name: c.name, v: c.v ?? this.deps.registry.latest(c.name)?.version ?? 1, args: c.args, clientTime: now }));
@@ -191,7 +191,7 @@ export class ActivityActor {
 
   /** Applies an API request's changes as `viewer`: all or none, and once however often `requestId` is sent. */
   submitIntegration(change: IntegrationChange): Promise<IntegrationResult> {
-    return this.serial(async () => {
+    return this.current(async () => {
       const { viewer, requestId, fingerprint, expectedVersion } = change;
       const effective = this.deps.projector.viewerIn?.(viewer, this.view, this.activityId) ?? viewer;
       if ((!this.version && !change.create) || this.deps.projector.viewKey(effective) === HIDDEN_VIEW) return { reason: 'not_found', message: "That activity isn't here" };
@@ -205,7 +205,7 @@ export class ActivityActor {
       };
       const committed = await replay();
       if (committed) return committed;
-      if (this.stale || (expectedVersion !== undefined && this.version !== expectedVersion)) return { reason: 'stale_version', message: 'Read the activity before retrying' };
+      if (expectedVersion !== undefined && this.version !== expectedVersion) return { reason: 'stale_version', message: 'Read the activity before retrying' };
       const now = this.deps.now();
       let prepared: ReturnType<IntegrationChange['prepare']>;
       try {
@@ -257,6 +257,14 @@ export class ActivityActor {
     });
     this.queue = next.catch(() => undefined);
     return next;
+  }
+
+  /** `serial`, for callers the hub retries on a fresh actor: what was queued when this one was retired runs there. */
+  private current<T>(fn: () => Promise<T> | T): Promise<T> {
+    return this.serial(() => {
+      if (this.stale) throw new ActorUnloadedError(this.activityId);
+      return fn();
+    });
   }
 
   /** Who the connection is here, given the records as they are in `view` (e.g. an activity's kind). */
@@ -343,8 +351,8 @@ export class ActivityActor {
     try {
       await this.deps.storage.commit(this.activityId, { fromVersion: this.version, version, records: changed, lastMutationIds: atomic ? {} : { [conn.clientId]: lastId }, log });
     } catch (err) {
-      // Another process wrote it, or the commit may have gone through without our hearing: load it afresh.
-      this.retire();
+      // Another process wrote it, or this may have been written without our hearing: load it afresh.
+      if (err instanceof StorageConflictError || err instanceof CommitUnknownError) this.retire();
       throw err;
     }
 
