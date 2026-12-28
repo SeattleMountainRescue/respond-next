@@ -38,7 +38,8 @@ person's is (`server/src/access.ts`): a grant changed in Respond counts on the
 next request, and a group change counts within the same few minutes it takes
 to reach the screens. If the directory no
 longer has the person, their keys are revoked for good, as their sessions
-are. A person can have ten working keys on a site.
+are. If the site's directory itself is removed, its people's keys are
+refused until it is back. A person can have ten working keys on a site.
 
 The session-authenticated equivalents are `GET` and `POST
 /api/integration-keys` and `DELETE /api/integration-keys/:keyId`. Send
@@ -217,9 +218,9 @@ Branch on the code, not the message.
 | HTTP | `error` | What to do |
 | --- | --- | --- |
 | 400 | `invalid_idempotency_key`, `invalid_json`, `bad_args`, `owner_not_allowed`, `unknown_unit` | Fix the header or input; don't retry unchanged. |
-| 401 | `unauthorized` | Check the hostname, token, revocation and whether the issuer is still in the directory. Don't retry unchanged. |
+| 401 | `unauthorized` | Check the hostname, token, revocation, whether the issuer is still in the directory and whether the server uses PostgreSQL. Don't retry unchanged. |
 | 403 | `forbidden`, `forbidden_scope` | The issuer lacks access to the operation, or the key does not allow writes. Don't retry unchanged. |
-| 404 | `not_found`, `no_activity` | Check the site, API availability and resource ID or visibility. A participant may no longer be on the activity. Don't retry unchanged. |
+| 404 | `not_found`, `no_activity` | Check the site and the resource ID or visibility. A participant may no longer be on the activity. Don't retry unchanged. |
 | 409 | `stale_version` | Read detail again, reconsider the write and send an updated version with a new request key. |
 | 409 | `idempotency_conflict` | Use the original input to replay the committed write. Use a fresh request key only for a distinct write. |
 | 409 | `at_in_future`, `closed`, `exists`, `light_mode`, `not_member`, `standby_only`, `target_gone`, `unit_out`, `unit_step` | Read current state and correct the input or resolve the domain refusal before making a new write. For `at_in_future`, also check the sender's clock. |

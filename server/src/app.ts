@@ -31,7 +31,7 @@ import type { GoogleSignIn, SignInStart } from './google';
 import { hasMaskable, iconSizeOf, iconSourceFor, IconRenderer } from './icons';
 import { activityWrites, keyAuth, newIntegrationCredential, NewIntegrationKey, type KeyEnv } from './integration';
 import { bodyLimit } from 'hono/body-limit';
-import { etag } from 'hono/etag';
+import { etag, RETAINED_304_HEADERS } from 'hono/etag';
 import type { webhookTargets } from './integrationWebhooks';
 import { hostnameOf, MAX_KEYS_PER_PERSON, type OrganizationStore } from './organizations';
 import { deviceLabel, SESSION_COOKIE, sessionIdOf, TOUCH_AFTER_MS, ttlOf, type SessionData, type SessionStore } from './sessions';
@@ -407,7 +407,7 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
     const data = listed.map(({ version: _, ...summary }: Rec) => summary as unknown as ActivitiesResponse['data'][number]);
     return c.json({ data } satisfies ActivitiesResponse);
   });
-  app.get('/api/activities/:activityId', reader, etag(), async (c) => {
+  app.get('/api/activities/:activityId', reader, etag({ retainedHeaders: [...RETAINED_304_HEADERS, 'set-cookie'] }), async (c) => {
     const activityId = c.req.param('activityId')!;
     // The list and archive are scopes, not activities.
     if (activityId.startsWith('$')) return c.json({ error: 'not_found' }, 404);
