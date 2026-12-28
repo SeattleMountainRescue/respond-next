@@ -33,9 +33,10 @@ You can list and revoke your own keys in **API keys**. Under **Admin >
 Organizations**, authorized admins can list keys (including owner and scope)
 and revoke them, but cannot issue a key for someone else. Revocation takes
 effect on the next API request. The displayed last-used time updates at most
-once every five minutes. Separately, Cedar directory lookups are cached for
-five minutes, so membership and group changes there may take that long to
-affect the key. Activity grants are refreshed on each request.
+once every five minutes. A key's access is worked out the way a signed-in
+person's is (`server/src/access.ts`): a grant changed in Respond counts on the
+next request, and a group change counts within the same few minutes it takes
+to reach the screens. A person the directory no longer has gets `401`.
 
 The session-authenticated equivalents are `GET` and `POST
 /api/integration-keys` and `DELETE /api/integration-keys/:keyId`. Send

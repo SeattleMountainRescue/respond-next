@@ -8,6 +8,7 @@ import {
 } from '@sync/domain';
 import { Hub, PostgresStorage } from '@sync/server';
 import { CRT, RMR, activityArgs } from '../../packages/domain/__tests__/helpers';
+import { AccessCache } from '../src/access';
 import { createSyncApp } from '../src/app';
 import { PostgresGrantStore } from '../src/grants';
 import { deliverIntegrationWebhooks, webhookTargets } from '../src/integrationWebhooks';
@@ -62,7 +63,7 @@ async function setup(registry: MutationRegistry = activityRegistry) {
   onTestFinished(async () => {
     try {
       await Promise.all([storage?.close(), orgStore?.close(), grantStore?.close()]);
-      await admin.query(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`);
+      await admin.query(`DROP DATABASE IF EXISTS ${database}`);
     } finally {
       await admin.end();
     }
@@ -76,7 +77,8 @@ async function setup(registry: MutationRegistry = activityRegistry) {
   const members = new MemberProviders(organizations);
   const hub = new Hub({ storage, registry, projector: siteActivityProjector(organizations.seesActivity), now: Date.now });
   const targets = webhookTargets(JSON.stringify({ review: { organizationId: CRT.id, url: 'https://example.test/receive' } }));
-  const { app } = createSyncApp(hub, { organizations, members, grants, sessions: new MemorySessionStore(), webhookTargets: targets, devSignIn: true });
+  const access = new AccessCache({ members, grants });
+  const { app } = createSyncApp(hub, { organizations, members, grants, access, accessCheckMs: 0, sessions: new MemorySessionStore(), webhookTargets: targets, devSignIn: true });
 
   async function signIn(email = AVERY_EMAIL, host = CRT_HOST, input: SignIn = {}) {
     const signed = await app.request('/api/auth/dev', {
@@ -127,7 +129,7 @@ async function setup(registry: MutationRegistry = activityRegistry) {
     ]);
     expect((await read(id)).records).toContainEqual(expect.objectContaining({ type: 'team', notes: 'Internal notes' }));
   }
-  return { api, signIn, issue, key, hub, read, version, mission, grants, organizations, members, targets };
+  return { api, signIn, issue, key, hub, read, version, mission, grants, access, organizations, members, targets };
 }
 
 const op = (name: string, args: object) => ({ name, args });
@@ -200,7 +202,7 @@ pgTest('T4: only the owner or an authorized organization admin can revoke a key'
 });
 
 pgTest('T5 and T6b: a member from a different provider keeps their session tier and receives a signed webhook', async () => {
-  const { api, signIn, issue, organizations, members, hub, targets } = await setup();
+  const { api, signIn, issue, organizations, members, access, hub, targets } = await setup();
   const session = await signIn(CROSS_SITE.email);
   expect(await (await session('/api/auth/session')).json()).toMatchObject({ session: { personRef: 'cross:1', tier: 'manage' } });
   const key = await issue(session, 'write', 'review');
@@ -211,7 +213,7 @@ pgTest('T5 and T6b: a member from a different provider keeps their session tier 
   expect((await client.detail(activityId)).status).toBe(200);
   await error(await api(key.token, CROSS_SITE.host).detail(activityId), 401, 'unauthorized');
   const send = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
-  await deliverIntegrationWebhooks(organizations, members, hub, targets, send);
+  await deliverIntegrationWebhooks(organizations, members, hub, targets, access, send);
   expect(send).toHaveBeenCalledTimes(1);
   const [, init] = send.mock.calls[0]!;
   const headers = new Headers(init?.headers);
@@ -238,7 +240,8 @@ pgTest('T6 and T8: mission projections use current per-activity grants and stop 
   }
   expect(await team()).toHaveProperty('notes', 'Internal notes');
   expect(await team('other-mission')).not.toHaveProperty('notes');
-  await grants.remove('kcsara:3', 'mission');
+  const manager = await signIn();
+  expect((await manager('/api/activities/mission/grants/kcsara:3', 'DELETE')).status).toBe(200);
   expect(await team()).not.toHaveProperty('notes');
   const revoked = await owner(`${personalKeys}/${key.id}`, 'DELETE');
   expect(revoked.status).toBe(200);

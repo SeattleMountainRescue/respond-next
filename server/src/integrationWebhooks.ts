@@ -5,7 +5,7 @@ import type { Hub } from '@sync/server';
 import type { MemberProviders } from './memberProviders';
 import type { OrganizationStore } from './organizations';
 import { integrationSession } from './integration';
-import { viewerOn, type People } from './signIn';
+import { viewerOn, type AccessCache } from './access';
 
 const Target = z.object({
   organizationId: z.string().min(1),
@@ -29,13 +29,13 @@ export const webhookSignature = (secret: string, timestamp: string, body: string
 
 export async function deliverIntegrationWebhooks(
   organizations: OrganizationStore, members: MemberProviders, hub: Hub, targets: ReturnType<typeof webhookTargets>,
-  send: typeof fetch = fetch, grants?: People['grants'],
+  access: AccessCache, send: typeof fetch = fetch,
 ) {
   for (let claim = 0; claim < 10; claim++) {
     const jobs = await organizations.claimWebhookJobs();
     await Promise.all(jobs.map(async (job) => {
       try {
-        const session = await integrationSession({ members, grants }, job);
+        const session = await integrationSession({ members }, access, job);
         if (session) {
           const target = targets.get(job.targetId);
           if (!target || target.organizationId !== job.organizationId) throw new Error('Webhook target is not configured for the organization');

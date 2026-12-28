@@ -25,33 +25,6 @@ CREATE TABLE IF NOT EXISTS integration_webhook_jobs (
   ready_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (key_id, activity_id)
 );
--- Collapse an existing per-version outbox without clearing its leases or backoff.
-DO $$
-BEGIN
-  IF EXISTS (
-    SELECT 1 FROM pg_constraint
-    WHERE conrelid = 'integration_webhook_jobs'::regclass AND contype = 'p' AND cardinality(conkey) = 3
-  ) THEN
-    LOCK TABLE integration_webhook_jobs IN ACCESS EXCLUSIVE MODE;
-    WITH latest AS (
-      SELECT key_id, activity_id, max(version) AS version, max(changed_at) AS changed_at,
-             max(attempts) AS attempts, max(ready_at) AS ready_at
-      FROM integration_webhook_jobs GROUP BY key_id, activity_id HAVING count(*) > 1
-    )
-    UPDATE integration_webhook_jobs j
-    SET changed_at = l.changed_at, attempts = l.attempts, ready_at = l.ready_at
-    FROM latest l
-    WHERE (j.key_id, j.activity_id, j.version) = (l.key_id, l.activity_id, l.version);
-    DELETE FROM integration_webhook_jobs j USING (
-      SELECT key_id, activity_id, max(version) AS version
-      FROM integration_webhook_jobs GROUP BY key_id, activity_id HAVING count(*) > 1
-    ) latest
-    WHERE (j.key_id, j.activity_id) = (latest.key_id, latest.activity_id) AND j.version < latest.version;
-    ALTER TABLE integration_webhook_jobs
-      DROP CONSTRAINT integration_webhook_jobs_pkey,
-      ADD PRIMARY KEY (key_id, activity_id);
-  END IF;
-END $$;
 CREATE INDEX IF NOT EXISTS integration_webhook_jobs_ready ON integration_webhook_jobs (ready_at);
 `;
 

@@ -5,9 +5,9 @@ import { z } from 'zod';
 import { HIDDEN_VIEW, Rejection, type ReadView } from '@sync/core';
 import { ACTIVITY_ARCHIVE_ID, ACTIVITY_KINDS, getActivity, ownerOptions, type ActivitySummaryRec, type ActivityUnitRec, type Organization } from '@sync/domain';
 import type { Hub } from '@sync/server';
+import { viewerOf, viewerOn, type AccessCache, type Signed } from './access';
 import type { OrganizationStore } from './organizations';
-import type { SessionData } from './sessions';
-import { refreshSession, viewerOf, viewerOn, type People } from './signIn';
+import type { People } from './signIn';
 
 const sha256 = (input: string) => createHash('sha256').update(input).digest('hex');
 const fingerprint = (value: unknown) => sha256(JSON.stringify(value, (_key, entry: unknown) =>
@@ -23,13 +23,12 @@ export function newIntegrationCredential() {
   return { id, token, sha256: sha256(token), signingSecret: randomBytes(32).toString('hex') };
 }
 
-export async function integrationSession(people: People, key: { organizationId: string; personRef: string }): Promise<SessionData | undefined> {
+/** Who a key acts as: its issuer, with what they may do now; undefined when the directory no longer has them. */
+export async function integrationSession(people: People, access: AccessCache, key: { organizationId: string; personRef: string }): Promise<Signed | undefined> {
   const found = await people.members?.lookup(key.personRef);
-  if (!found) return undefined;
-  return refreshSession(people, {
-    userId: key.personRef, personRef: key.personRef, name: found.member.name, email: found.member.email ?? '',
-    class: 'member', orgId: key.organizationId, tier: found.tier,
-  }, found.tier);
+  const now = found && (await access.of({ personRef: key.personRef, via: 'google' }));
+  if (!now) return undefined;
+  return { userId: key.personRef, personRef: key.personRef, name: found.member.name, class: 'member', orgId: key.organizationId, ...now };
 }
 
 const id = z.string().min(1).max(200).refine((value) => !value.startsWith('$'));
@@ -85,7 +84,7 @@ function choices(orgs: OrganizationStore, site: Organization, view: ReadView) {
 }
 
 type Key = NonNullable<Awaited<ReturnType<OrganizationStore['integrationKey']>>>;
-type Env = { Variables: { site: Organization; key: Key; session: SessionData } };
+type Env = { Variables: { site: Organization; key: Key; session: Signed } };
 async function writeInput(c: Context<Env>) {
   if (c.get('key').scope !== 'write') return { response: c.json({ error: 'forbidden_scope' }, 403) };
   const requestKey = c.req.header('idempotency-key');
@@ -99,7 +98,7 @@ async function writeInput(c: Context<Env>) {
   }
 }
 
-export function integrationRoutes(hub: Hub, orgs: OrganizationStore, people: People) {
+export function integrationRoutes(hub: Hub, orgs: OrganizationStore, people: People, access: AccessCache) {
   const routes = new Hono<Env>();
   routes.use('*', async (c, next) => {
     c.header('Cache-Control', 'no-store');
@@ -108,9 +107,9 @@ export function integrationRoutes(hub: Hub, orgs: OrganizationStore, people: Peo
     const match = token?.match(/^(key-[0-9a-f]{32})\.[0-9a-f]{64}$/);
     const key = match?.[1] ? await orgs.integrationKey(match[1], c.get('site').id) : undefined;
     if (!token || !key || !timingSafeEqual(Buffer.from(key.sha256, 'hex'), Buffer.from(sha256(token), 'hex'))) return c.json({ error: 'unauthorized' }, 401);
-    let session: SessionData | undefined;
+    let session: Signed | undefined;
     try {
-      session = await integrationSession(people, key);
+      session = await integrationSession(people, access, key);
     } catch {
       console.error('integration: member access unavailable for key', key.id);
       return c.json({ error: 'directory_unavailable' }, 503);

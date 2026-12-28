@@ -38,7 +38,7 @@ describe.skipIf(!available)('PostgreSQL webhook queue', () => {
   afterEach(async () => {
     try {
       await Promise.all([organizations?.close(), storage?.close(), db?.end()]);
-      await maintenance.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+      await maintenance.query(`DROP DATABASE IF EXISTS ${name}`);
     } finally {
       await maintenance.end();
       organizations = storage = db = undefined;
@@ -103,21 +103,5 @@ describe.skipIf(!available)('PostgreSQL webhook queue', () => {
     expect(await jobs()).toEqual([]);
     await commit(101);
     expect(await jobs()).toEqual([]);
-  });
-
-  it('upgrades a legacy outbox without dropping the latest version or clearing backoff', async () => {
-    await db!.query(`
-      ALTER TABLE integration_webhook_jobs DROP CONSTRAINT integration_webhook_jobs_pkey,
-        ADD PRIMARY KEY (key_id, activity_id, version);
-      INSERT INTO integration_webhook_jobs (key_id, activity_id, version, changed_at, attempts, ready_at) VALUES
-        ('key', 'activity', 1, 20, 4, '2030-01-01T00:00:00Z'),
-        ('key', 'activity', 2, 19, 0, '2029-01-01T00:00:00Z');
-    `);
-    await storage!.close();
-    storage = undefined;
-    storage = await PostgresStorage.connect(url);
-    expect(await jobs()).toEqual([{ version: '2', changed_at: '20', attempts: 4, ready_at: new Date('2030-01-01T00:00:00Z') }]);
-    await commit(1);
-    expect(await jobs()).toEqual([{ version: '2', changed_at: '20', attempts: 4, ready_at: new Date('2030-01-01T00:00:00Z') }]);
   });
 });

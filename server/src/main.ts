@@ -10,6 +10,7 @@ import { createSyncApp } from './app';
 import { SummaryWriter } from './summaries';
 import { ActivityLogWriter } from './activityLog';
 import { MemoryLocationCatalog, PostgresLocationCatalog, type LocationCatalog } from './locations';
+import { AccessCache } from './access';
 import { MemoryGrantStore, PostgresGrantStore, type GrantStore } from './grants';
 import { MemberInfoWriter } from './memberInfo';
 import { MemberProviders } from './memberProviders';
@@ -100,6 +101,7 @@ function uiDir(): string | undefined {
 }
 
 const members = new MemberProviders(organizations);
+const access = new AccessCache({ members, grants });
 const summaries = new SummaryWriter(() => hub);
 const memberInfo = new MemberInfoWriter(() => hub, members);
 const activityLog = new ActivityLogWriter(() => hub);
@@ -127,7 +129,7 @@ if (organizations.canSignIntegrationWebhooks) {
   setInterval(() => {
     if (running) return;
     running = true;
-    void deliverIntegrationWebhooks(organizations, members, hub, hooks, undefined, grants)
+    void deliverIntegrationWebhooks(organizations, members, hub, hooks, access)
       .catch((err) => console.error('integration webhook worker failed', err))
       .finally(() => { running = false; });
   }, 5000).unref();
@@ -150,6 +152,7 @@ const { app, injectWebSocket } = createSyncApp(hub, {
   buildId: process.env.BUILD_ID,
   members,
   grants,
+  access,
   locations,
   weather: new NoaaWeather(),
   debugActivity: !devTools
