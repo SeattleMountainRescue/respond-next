@@ -58,8 +58,8 @@ export interface ActivityStorage {
   commit(activityId: string, batch: CommitBatch): Promise<void>;
   /** The latest log entries for an activity, oldest first; for debugging tools. */
   recentLog(activityId: string, limit: number): Promise<LogEntry[]>;
-  /** The last entry of a committed integration request, whose version is the one the request returned. */
-  integrationReceipt(activityId: string, clientId: string): Promise<LogEntry | undefined>;
+  /** A client's latest log entry for an activity. */
+  lastEntry(activityId: string, clientId: string): Promise<LogEntry | undefined>;
   /** Every stored activity's id, e.g. to rebuild summaries. */
   activityIds(): Promise<string[]>;
 }
@@ -92,7 +92,7 @@ export class MemoryStorage implements ActivityStorage {
     return this.log.filter((e) => e.activityId === activityId).slice(-limit);
   }
 
-  async integrationReceipt(activityId: string, clientId: string): Promise<LogEntry | undefined> {
+  async lastEntry(activityId: string, clientId: string): Promise<LogEntry | undefined> {
     return this.log.filter((e) => e.activityId === activityId && e.clientId === clientId).at(-1);
   }
 

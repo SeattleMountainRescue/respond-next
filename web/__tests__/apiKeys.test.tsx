@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { fetchApi, type IntegrationKeyView, type NewIntegrationKey } from '../src/shell/api';
+import type { IntegrationKeyView, NewIntegrationKeyRequest } from '@sync/domain';
+import { fetchApi } from '../src/shell/api';
 import { CRT, serverWithActivity, signIn } from './app';
 
 let server: Awaited<ReturnType<typeof serverWithActivity>> | undefined;
@@ -16,7 +17,7 @@ const personalPath = '/api/integration-keys';
 const createdAt = '2026-01-01T00:00:00.000Z';
 const revokedAt = '2026-01-02T00:00:00.000Z';
 const key = (input: Partial<IntegrationKeyView> = {}): IntegrationKeyView => ({
-  id: 'key/1', name: 'Dashboard', scope: 'read', createdAt, lastUsedAt: null, revokedAt: null, webhookTarget: null, ...input,
+  id: 'key/1', name: 'Dashboard', scope: 'read', createdAt, lastUsedAt: null, revokedAt: null, webhookTarget: null, personRef: 'kcsara:1', ...input,
 });
 
 async function openAccountPage(name: string) {
@@ -29,7 +30,7 @@ it('lets a signed-in member issue and revoke personal keys, showing credentials 
   const http = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === personalPath && !init?.method) return Response.json({ keys });
     if (url === personalPath && init?.method === 'POST') {
-      const input = JSON.parse(init.body as string) as NewIntegrationKey;
+      const input = JSON.parse(init.body as string) as NewIntegrationKeyRequest;
       const id = `key/${keys.length + 1}`;
       keys.push(key({ id, name: input.name, scope: input.scope, webhookTarget: input.webhookTarget ?? null }));
       return Response.json({ id, token: `token-${id}`, ...(input.webhookTarget && { signingSecret: 'test-signing-secret' }) }, { status: 201 });
@@ -60,12 +61,17 @@ it('lets a signed-in member issue and revoke personal keys, showing credentials 
   fireEvent.click(screen.getByRole('button', { name: 'Issue key' }));
   expect(await screen.findByDisplayValue('token-key/1')).toBeTruthy();
   expect(screen.getByDisplayValue('test-signing-secret')).toBeTruthy();
-  expect(await screen.findByText(/write.*Created.*Never used.*Webhook: dispatch/)).toBeTruthy();
+  expect(await screen.findByText(/Read and write.*Created.*Never used.*Webhook: dispatch/)).toBeTruthy();
   expect(http).toHaveBeenCalledWith(personalPath, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'Dashboard', scope: 'write', webhookTarget: 'dispatch' }),
   });
-  fireEvent.click(screen.getByRole('button', { name: 'Hide credentials' }));
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  fireEvent.click(screen.getByRole('button', { name: 'Copy API token' }));
+  expect(await screen.findByText('Copied')).toBeTruthy();
+  expect(writeText).toHaveBeenCalledWith('token-key/1');
+  fireEvent.click(screen.getByRole('button', { name: 'I’ve saved them' }));
   expect(screen.queryByDisplayValue('token-key/1')).toBeNull();
   expect(screen.queryByDisplayValue('test-signing-secret')).toBeNull();
 
@@ -96,7 +102,7 @@ it('lets a signed-in member issue and revoke personal keys, showing credentials 
 
 it('lets organization admins see key owners and scopes and revoke keys, but not issue them', async () => {
   const adminPath = `/api/admin/organizations/${CRT.id}/integration-keys`;
-  const adminKey = { ...key({ name: 'Team dashboard', scope: 'write' }), personRef: 'kcsara:1' };
+  const adminKey = key({ name: 'Team dashboard', scope: 'write' });
   const http = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === adminPath && !init?.method) return Response.json({ keys: [adminKey] });
     if (url === `${adminPath}/key%2F1` && init?.method === 'DELETE') {

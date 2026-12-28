@@ -127,7 +127,7 @@ export const correctParticipantStatus = defineMutation({
 export const setEta = defineMutation({
   name: 'setEta',
   version: 1,
-  args: z.object({ participantId: id, eta: z.number().finite().nullable() }),
+  args: z.object({ participantId: id, eta: at.nullable() }),
   describe: (a, view) => (a.eta === null ? `Clear ${participantName(view, a.participantId)}'s ETA` : `Set ${participantName(view, a.participantId)}'s ETA`),
   run(tx, a, ctx) {
     requireOpen(tx);

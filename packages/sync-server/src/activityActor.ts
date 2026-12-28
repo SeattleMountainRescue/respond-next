@@ -84,7 +84,15 @@ export interface IntegrationChange {
 
 export type IntegrationResult = { version: number } | { reason: string; message: string };
 
-type Applied = { writes: Map<string, Rec> } | { reason: string; message: string };
+type Refusal = { reason: string; message: string };
+type Applied = { writes: Map<string, Rec> } | Refusal;
+
+interface PushOptions {
+  /** From the server itself or the API, which needn't be subscribed. */
+  system?: boolean;
+  /** All of the changes or none; `receipt` is logged with them, to recognize the request if it's sent again. */
+  atomic?: { receipt: string };
+}
 
 /**
  * Owns one activity in memory and applies its mutations one at a time. Only one actor may own
@@ -98,7 +106,7 @@ export class ActivityActor {
   private readonly lastMutationIds = new Map<string, number>();
   private readonly subs = new Map<string, Subscription>();
   private queue: Promise<unknown> = Promise.resolve();
-  /** Set when storage shows another process wrote this activity; the hub then loads a fresh actor. */
+  /** Set when storage may hold something newer than this does; the hub then loads a fresh actor. */
   stale = false;
   /** Set once the hub unloads it for being idle; nothing more runs on it. */
   unloaded = false;
@@ -141,7 +149,7 @@ export class ActivityActor {
   }
 
   push(conn: ActorConn, mutations: WireMutation[]): Promise<void> {
-    return this.serial(() => this.doPush(conn, mutations));
+    return this.serial(async () => void (await this.doPush(conn, mutations)));
   }
 
   /** The activity as `viewer` sees it, once: what a subscription starts with, without the subscription. */
@@ -172,15 +180,16 @@ export class ActivityActor {
    * `viewer`, through the same rules and log as a client's. Ids continue the 'system' client's sequence.
    */
   pushAsSystem(viewer: Viewer, changes: { name: string; v?: number; args: unknown }[]): Promise<void> {
-    return this.serial(() => {
+    return this.serial(async () => {
       let id = this.lastMutationIds.get(SYSTEM_CLIENT) ?? 0;
       const now = this.deps.now();
       const mutations: WireMutation[] = changes.map((c) => ({ id: ++id, name: c.name, v: c.v ?? this.deps.registry.latest(c.name)?.version ?? 1, args: c.args, clientTime: now }));
       const conn: ActorConn = { id: SYSTEM_CLIENT, clientId: SYSTEM_CLIENT, viewer, send: (m) => m.t === 'reject' && console.warn(`sync: system change refused on ${this.activityId}: ${m.message}`), close: () => {} };
-      return this.doPush(conn, mutations, true);
+      await this.doPush(conn, mutations, { system: true });
     });
   }
 
+  /** Applies an API request's changes as `viewer`: all or none, and once however often `requestId` is sent. */
   submitIntegration(change: IntegrationChange): Promise<IntegrationResult> {
     return this.serial(async () => {
       const { viewer, requestId, fingerprint, expectedVersion } = change;
@@ -188,7 +197,7 @@ export class ActivityActor {
       if ((!this.version && !change.create) || this.deps.projector.viewKey(effective) === HIDDEN_VIEW) return { reason: 'not_found', message: "That activity isn't here" };
       const clientId = INTEGRATION_CLIENT_PREFIX + requestId;
       const replay = async (): Promise<IntegrationResult | undefined> => {
-        const receipt = await this.deps.storage.integrationReceipt(this.activityId, clientId);
+        const receipt = await this.deps.storage.lastEntry(this.activityId, clientId);
         if (!receipt) return undefined;
         return receipt.requestFingerprint !== fingerprint
           ? { reason: 'idempotency_conflict', message: 'That request key was used with different input' }
@@ -205,22 +214,17 @@ export class ActivityActor {
         if (!(err instanceof Rejection)) throw err;
         return { reason: err.code, message: err.message };
       }
-      let rejected: IntegrationResult | undefined;
-      const conn: ActorConn = {
-        id: clientId, clientId, viewer,
-        send: (msg) => { if (msg.t === 'reject') rejected = { reason: msg.reason, message: msg.message }; },
-        close: () => { rejected = { reason: 'stale_version', message: 'Read the activity before retrying' }; },
-      };
+      const conn: ActorConn = { id: clientId, clientId, viewer, send: () => {}, close: () => {} };
       try {
         const operations = Array.isArray(prepared) ? prepared : [prepared];
-        await this.doPush(conn, operations.map(({ name, args }, index) => ({
+        const refused = await this.doPush(conn, operations.map(({ name, args }, index) => ({
           id: index + 1, name, args, v: this.deps.registry.latest(name)?.version ?? 1, clientTime: now,
-        })), true, fingerprint);
+        })), { system: true, atomic: { receipt: fingerprint } });
+        return refused ?? { version: this.version };
       } catch (err) {
         if (!(err instanceof StorageConflictError)) throw err;
         return (await replay()) ?? { reason: 'stale_version', message: 'Read the activity before retrying' };
       }
-      return rejected ?? { version: this.version };
     });
   }
 
@@ -279,8 +283,11 @@ export class ActivityActor {
     this.subs.set(conn.id, { conn, viewKey, sentVersion: this.version, sentMutationId: lastMutationId });
   }
 
-  private async doPush(conn: ActorConn, mutations: WireMutation[], system = false, requestFingerprint?: string): Promise<void> {
-    if (this.stale) return conn.close(1012, 'activity reloaded');
+  private async doPush(conn: ActorConn, mutations: WireMutation[], { system = false, atomic }: PushOptions = {}): Promise<Refusal | undefined> {
+    if (this.stale) {
+      conn.close(1012, 'activity reloaded');
+      return;
+    }
     if (!system && !this.subs.has(conn.id)) {
       conn.send({ t: 'error', code: 'not_subscribed', message: `Subscribe to ${this.activityId} before pushing` });
       return;
@@ -308,10 +315,7 @@ export class ActivityActor {
       };
       const result = this.applyOne(batch, conn, m, receivedAt);
       if ('reason' in result) {
-        if (requestFingerprint !== undefined) {
-          conn.send({ t: 'reject', activityId: this.activityId, mutationId: m.id, reason: result.reason, message: result.message });
-          return;
-        }
+        if (atomic) return result;
         log.push({ ...entry, version, outcome: 'rejected', reason: result.reason, effects: [] });
         rejects.push({ t: 'reject', activityId: this.activityId, mutationId: m.id, reason: result.reason, message: result.message });
         continue;
@@ -324,7 +328,7 @@ export class ActivityActor {
         batch.writes.set(key, stamped);
       }
       const at = (m.args as { at?: unknown } | null)?.at;
-      log.push({ ...entry, version, at: typeof at === 'number' ? at : undefined, outcome: 'applied', effects, ...(requestFingerprint === undefined ? {} : { requestFingerprint }) });
+      log.push({ ...entry, version, at: typeof at === 'number' ? at : undefined, outcome: 'applied', effects, ...(atomic && { requestFingerprint: atomic.receipt }) });
     }
     if (log.length === 0) return;
     // An activity that doesn't exist (nothing has applied to it) stays that way until a change does
@@ -337,15 +341,16 @@ export class ActivityActor {
 
     const changed = [...batch.writes.values()];
     try {
-      await this.deps.storage.commit(this.activityId, { fromVersion: this.version, version, records: changed, lastMutationIds: requestFingerprint === undefined ? { [conn.clientId]: lastId } : {}, log });
+      await this.deps.storage.commit(this.activityId, { fromVersion: this.version, version, records: changed, lastMutationIds: atomic ? {} : { [conn.clientId]: lastId }, log });
     } catch (err) {
-      if (err instanceof StorageConflictError) this.retire();
+      // Another process wrote it, or the commit may have gone through without our hearing: load it afresh.
+      this.retire();
       throw err;
     }
 
     for (const r of changed) this.records.set(recKey(r), r);
     this.version = version;
-    if (requestFingerprint === undefined) this.lastMutationIds.set(conn.clientId, lastId);
+    if (!atomic) this.lastMutationIds.set(conn.clientId, lastId);
     for (const r of rejects) conn.send(r);
     this.fanOut(changed);
     if (changed.length) this.deps.onCommit?.(this.activityId, this.view, log.filter((e) => e.outcome === 'applied').map((entry) => ({ entry, viewer: conn.viewer })));
@@ -360,7 +365,7 @@ export class ActivityActor {
     if (this.deps.projector.viewKey(viewer) === HIDDEN_VIEW) return reject('not_found', "That activity isn't here");
     if (def.allow && !def.allow(viewer)) return reject('forbidden', 'Your role cannot make this change');
     const parsed = def.args.safeParse(m.args);
-    if (!parsed.success) return reject('bad_args', parsed.error.issues[0]?.message ?? 'Invalid change');
+    if (!parsed.success) return reject('bad_args', issueText(parsed.error) ?? 'Invalid change');
     if (def.timed) {
       const at = (parsed.data as { at?: unknown }).at;
       if (typeof at !== 'number') return reject('bad_args', 'Missing time');
@@ -418,4 +423,10 @@ export class ActivityActor {
     }
     return { upserts, deletes };
   }
+}
+
+/** The first problem with a change's arguments, and which one it's with. */
+function issueText(error: { issues: { path: PropertyKey[]; message: string }[] }): string | undefined {
+  const issue = error.issues[0];
+  return issue && [issue.path.join('.'), issue.message].filter(Boolean).join(': ');
 }

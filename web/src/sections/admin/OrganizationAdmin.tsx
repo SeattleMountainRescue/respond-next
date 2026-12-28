@@ -1,8 +1,8 @@
 import { Alert, Box, Button, List, ListItemButton, ListItemText, Paper, Stack, TextField, Typography } from '@mui/material';
 import { useCallback, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import type { AdminOrganizationsResponse, MemberProviderConfig, MemberProviderView, Organization, SignInProviderConfig, SignInProviderView, SiteAdminsResponse } from '@sync/domain';
-import { useApi, type AdminIntegrationKeyView } from '../../shell/api';
+import type { AdminOrganizationsResponse, IntegrationKeyView, MemberProviderConfig, MemberProviderView, Organization, SignInProviderConfig, SignInProviderView, SiteAdminsResponse } from '@sync/domain';
+import { useApi } from '../../shell/api';
 import { useDialogs } from '../../shell/dialogs';
 import { ToolbarPage } from '../../shell/ToolbarPage';
 import { parseList } from './adminFields';
@@ -129,7 +129,7 @@ export function OrganizationAdmin() {
 function IntegrationKeys({ organizationId }: { organizationId: string }) {
   const api = useApi();
   const { confirm } = useDialogs();
-  const [keys, setKeys] = useState<AdminIntegrationKeyView[]>();
+  const [keys, setKeys] = useState<IntegrationKeyView[]>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const load = useCallback(async () => {
@@ -140,8 +140,8 @@ function IntegrationKeys({ organizationId }: { organizationId: string }) {
     }
   }, [api, organizationId]);
   useEffect(() => { void load(); }, [load]);
-  const revoke = async (key: AdminIntegrationKeyView) => {
-    if (!(await confirm({ prompt: `Revoke the integration key ${key.name}?`, destructive: true, label: 'Revoke' }))) return;
+  const revoke = async (key: IntegrationKeyView) => {
+    if (!(await confirm({ prompt: `Revoke the API key ${key.name}?`, destructive: true, label: 'Revoke' }))) return;
     setError('');
     setBusy(true);
     try {
@@ -156,10 +156,10 @@ function IntegrationKeys({ organizationId }: { organizationId: string }) {
   return (
     <Paper sx={{ p: 2 }}>
       <Stack spacing={2}>
-        <Typography variant="h5">Integration keys</Typography>
+        <Typography variant="h5">API keys</Typography>
         {error && <Alert severity="error">{error}</Alert>}
-        {!keys && !error && <Typography>Loading integration keys…</Typography>}
-        {keys?.length === 0 && <Typography>No integration keys.</Typography>}
+        {!keys && !error && <Typography>Loading API keys…</Typography>}
+        {keys?.length === 0 && <Typography>No API keys.</Typography>}
         {keys?.map((key) => (
           <Stack direction="row" sx={{ justifyContent: 'space-between' }} key={key.id}>
             <ListItemText primary={key.name} secondary={`${key.personRef} · ${key.scope} · ${key.revokedAt ? 'Revoked' : key.lastUsedAt ? `Last used ${new Date(key.lastUsedAt).toLocaleString()}` : 'Never used'}`} />

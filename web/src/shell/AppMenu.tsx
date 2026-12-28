@@ -45,7 +45,7 @@ export function AppMenu() {
           >
             Preferences
           </MenuItem>
-          {session && (
+          {session?.class === 'member' && !session.personRef.startsWith('adhoc:') && (
             <MenuItem
               onClick={() => {
                 handleClose();

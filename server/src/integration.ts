@@ -3,9 +3,9 @@ import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import { HIDDEN_VIEW, Rejection, type ReadView } from '@sync/core';
-import { ACTIVITY_ARCHIVE_ID, ACTIVITY_KINDS, getActivity, ownerOptions, type ActivitySummaryRec, type ActivityUnitRec, type Organization } from '@sync/domain';
+import { ACTIVITY_ARCHIVE_ID, ACTIVITY_KINDS, currentUnitOf, findParticipantByPersonRef, getActivity, ownerOptions, participantIdFor, type ActivitySummaryRec, type ActivityUnitRec, type Organization } from '@sync/domain';
 import type { Hub } from '@sync/server';
-import { viewerOf, viewerOn, type AccessCache, type Signed } from './access';
+import { viewerOf, viewerOn, type AccessCache, type ActingPerson } from './access';
 import type { OrganizationStore } from './organizations';
 import type { People } from './signIn';
 
@@ -23,10 +23,17 @@ export function newIntegrationCredential() {
   return { id, token, sha256: sha256(token), signingSecret: randomBytes(32).toString('hex') };
 }
 
-/** Who a key acts as: its issuer, with what they may do now; undefined when the directory no longer has them. */
-export async function integrationSession(people: People, access: AccessCache, key: { organizationId: string; personRef: string }): Promise<Signed | undefined> {
+/**
+ * Who a key acts as: its issuer, with what they may do now. Undefined when the directory no longer has
+ * them: like their sessions, their keys end for good.
+ */
+export async function integrationSession(orgs: OrganizationStore, people: People, access: AccessCache, key: { organizationId: string; personRef: string }): Promise<ActingPerson | undefined> {
   const found = await people.members?.lookup(key.personRef);
-  const now = found && (await access.of({ personRef: key.personRef, via: 'google' }));
+  if (!found) {
+    await orgs.revokePersonKeys(key.personRef);
+    return undefined;
+  }
+  const now = await access.of({ personRef: key.personRef, via: 'google' });
   if (!now) return undefined;
   return { userId: key.personRef, personRef: key.personRef, name: found.member.name, class: 'member', orgId: key.organizationId, ...now };
 }
@@ -51,6 +58,8 @@ function choices(orgs: OrganizationStore, site: Organization, view: ReadView) {
   const stored = getActivity(view);
   let currentOwner = stored?.ownerOrgId;
   let currentKind = stored?.kind;
+  /** The unit each person is under after the operations so far. */
+  const personUnits = new Map<string, string>();
   const addedUnits = new Map<string, { id: string; title: string; rosterName: string | null }>();
   return (name: string, args: Record<string, unknown>) => {
     if (name === 'createActivity' || name === 'updateActivity') {
@@ -70,7 +79,11 @@ function choices(orgs: OrganizationStore, site: Organization, view: ReadView) {
     }
     if (name !== 'addParticipant' && name !== 'setParticipantStatus' && name !== 'setUnitStatus') return { name, args };
     if ('unit' in args) throw new Rejection('bad_args', 'Send unitId rather than unit');
-    const { unitId = site.id, ...rest } = args;
+    const participantId = name === 'setParticipantStatus' ? args.participantId
+      : name === 'addParticipant' && typeof args.personRef === 'string' ? (findParticipantByPersonRef(view, args.personRef)?.id ?? participantIdFor(args.personRef)) : undefined;
+    // A status alone doesn't move anyone: it's under the unit they're already with.
+    const theirs = name === 'setParticipantStatus' && typeof participantId === 'string' ? (personUnits.get(participantId) ?? currentUnitOf(view, participantId)) : undefined;
+    const { unitId = theirs ?? site.id, ...rest } = args;
     if (typeof unitId !== 'string') throw new Rejection('bad_args', 'unitId must be a string');
     const existing = view.get<ActivityUnitRec>('activityUnit', unitId) ?? addedUnits.get(unitId);
     const option = ownAndPartners.find((unit) => unit.id === unitId) ??
@@ -79,12 +92,13 @@ function choices(orgs: OrganizationStore, site: Organization, view: ReadView) {
     const unit = existing ? { id: existing.id, title: existing.title, rosterName: existing.rosterName }
       : { id: option!.id, title: option!.title, rosterName: option!.shortTitle };
     addedUnits.set(unitId, unit);
+    if (typeof participantId === 'string') personUnits.set(participantId, unitId);
     return { name, args: { ...rest, unit } };
   };
 }
 
 type Key = NonNullable<Awaited<ReturnType<OrganizationStore['integrationKey']>>>;
-type Env = { Variables: { site: Organization; key: Key; session: Signed } };
+type Env = { Variables: { site: Organization; key: Key; session: ActingPerson } };
 async function writeInput(c: Context<Env>) {
   if (c.get('key').scope !== 'write') return { response: c.json({ error: 'forbidden_scope' }, 403) };
   const requestKey = c.req.header('idempotency-key');
@@ -98,6 +112,9 @@ async function writeInput(c: Context<Env>) {
   }
 }
 
+/** What a request is logged under, with the key's id readable so its changes can be found. Key ids are never reused, on any site. */
+const requestIdOf = (c: Context<Env>, requestKey: string) => `${c.get('key').id}:${requestKey}`;
+
 export function integrationRoutes(hub: Hub, orgs: OrganizationStore, people: People, access: AccessCache) {
   const routes = new Hono<Env>();
   routes.use('*', async (c, next) => {
@@ -107,9 +124,9 @@ export function integrationRoutes(hub: Hub, orgs: OrganizationStore, people: Peo
     const match = token?.match(/^(key-[0-9a-f]{32})\.[0-9a-f]{64}$/);
     const key = match?.[1] ? await orgs.integrationKey(match[1], c.get('site').id) : undefined;
     if (!token || !key || !timingSafeEqual(Buffer.from(key.sha256, 'hex'), Buffer.from(sha256(token), 'hex'))) return c.json({ error: 'unauthorized' }, 401);
-    let session: Signed | undefined;
+    let session: ActingPerson | undefined;
     try {
-      session = await integrationSession(people, access, key);
+      session = await integrationSession(orgs, people, access, key);
     } catch {
       console.error('integration: member access unavailable for key', key.id);
       return c.json({ error: 'directory_unavailable' }, 503);
@@ -149,8 +166,8 @@ export function integrationRoutes(hub: Hub, orgs: OrganizationStore, people: Peo
     const parsed = create.safeParse(input.body);
     if (!parsed.success) return c.json({ error: 'bad_args', message: parsed.error.issues[0]?.message }, 400);
     const site = c.get('site');
-    const requestId = fingerprint([site.id, c.get('key').id, input.requestKey]);
-    const activityId = `integration-${requestId}`;
+    const requestId = requestIdOf(c, input.requestKey);
+    const activityId = `integration-${sha256(requestId)}`;
     const result = await hub.submitIntegration(activityId, {
       viewer: viewerOf(c.get('session')), requestId, fingerprint: fingerprint(parsed.data.args), expectedVersion: 0, create: true,
       prepare: (view) => choices(orgs, site, view)('createActivity', parsed.data.args),
@@ -168,7 +185,7 @@ export function integrationRoutes(hub: Hub, orgs: OrganizationStore, people: Peo
     const batch = parsed.data;
     const site = c.get('site');
     const result = await hub.submitIntegration(activityId, {
-      viewer: viewerOn(c.get('session'), activityId), requestId: fingerprint([site.id, c.get('key').id, input.requestKey]),
+      viewer: viewerOn(c.get('session'), activityId), requestId: requestIdOf(c, input.requestKey),
       fingerprint: fingerprint(batch), expectedVersion: 'expectedVersion' in batch ? batch.expectedVersion : undefined,
       prepare: (view) => {
         if ('expectedParticipantVersion' in batch) {

@@ -10,6 +10,9 @@ import type {
   DevicesResponse,
   DevSignInRequest,
   GrantResponse,
+  IntegrationKeyView,
+  IssuedIntegrationKey,
+  NewIntegrationKeyRequest,
   TierGrant,
   MemberInfo,
   MemberProviderConfig,
@@ -51,7 +54,7 @@ export interface Api {
   /** NOAA's current forecast for a point; throws with the reason when there isn't one. */
   weather(lat: number, lon: number): Promise<WeatherReport>;
   integrationKeys(): Promise<IntegrationKeyView[]>;
-  issueIntegrationKey(input: NewIntegrationKey): Promise<IssuedIntegrationKey>;
+  issueIntegrationKey(input: NewIntegrationKeyRequest): Promise<IssuedIntegrationKey>;
   revokeIntegrationKey(keyId: string): Promise<void>;
   admin: AdminApi;
 }
@@ -61,7 +64,7 @@ export interface AdminApi {
   organizations(): Promise<AdminOrganizationsResponse>;
   saveOrganization(org: Organization): Promise<Organization>;
   removeOrganization(id: string): Promise<void>;
-  integrationKeys(id: string): Promise<AdminIntegrationKeyView[]>;
+  integrationKeys(id: string): Promise<IntegrationKeyView[]>;
   revokeIntegrationKey(id: string, keyId: string): Promise<void>;
   siteAdmins(): Promise<SiteAdminsResponse>;
   setSiteAdmins(stored: string[]): Promise<SiteAdminsResponse>;
@@ -71,34 +74,6 @@ export interface AdminApi {
   signInProviders(): Promise<AdminSignInProvidersResponse>;
   saveSignInProvider(provider: SignInProviderConfig): Promise<void>;
   removeSignInProvider(id: string): Promise<void>;
-}
-
-export type IntegrationKeyScope = 'read' | 'write';
-
-export interface NewIntegrationKey {
-  name: string;
-  scope: IntegrationKeyScope;
-  webhookTarget?: string;
-}
-
-export interface IssuedIntegrationKey {
-  id: string;
-  token: string;
-  signingSecret?: string;
-}
-
-export interface IntegrationKeyView {
-  id: string;
-  name: string;
-  scope: IntegrationKeyScope;
-  createdAt: string;
-  lastUsedAt: string | null;
-  revokedAt: string | null;
-  webhookTarget: string | null;
-}
-
-export interface AdminIntegrationKeyView extends Pick<IntegrationKeyView, 'id' | 'name' | 'scope' | 'lastUsedAt' | 'revokedAt'> {
-  personRef: string;
 }
 
 async function call<T>(what: string, url: string, init?: RequestInit): Promise<T> {
@@ -184,7 +159,7 @@ export const fetchApi: Api = {
       await call('remove organization', `/api/admin/organizations/${encodeURIComponent(id)}`, { method: 'DELETE' });
     },
     async integrationKeys(id) {
-      return (await call<{ keys: AdminIntegrationKeyView[] }>('integration keys', adminIntegrationKeyPath(id))).keys;
+      return (await call<{ keys: IntegrationKeyView[] }>('integration keys', adminIntegrationKeyPath(id))).keys;
     },
     async revokeIntegrationKey(id, keyId) {
       await call('revoke integration key', `${adminIntegrationKeyPath(id)}/${encodeURIComponent(keyId)}`, { method: 'DELETE' });

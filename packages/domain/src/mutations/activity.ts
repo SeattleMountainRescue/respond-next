@@ -13,7 +13,7 @@ const ActivityFields = z.object({
   description: z.string(),
   location: Location,
   mapId: z.string().trim(),
-  startTime: z.number().finite(),
+  startTime: at,
   earlySignInWindow: z.number().nonnegative().nullable(),
   ownerOrgId: id,
   mode: z.enum(ACTIVITY_MODES),

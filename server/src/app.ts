@@ -31,7 +31,7 @@ import { hasMaskable, iconSizeOf, iconSourceFor, IconRenderer } from './icons';
 import { integrationRoutes, newIntegrationCredential, NewIntegrationKey } from './integration';
 import { bodyLimit } from 'hono/body-limit';
 import type { webhookTargets } from './integrationWebhooks';
-import { hostnameOf, type OrganizationStore } from './organizations';
+import { hostnameOf, MAX_KEYS_PER_PERSON, type OrganizationStore } from './organizations';
 import { deviceLabel, SESSION_COOKIE, sessionIdOf, TOUCH_AFTER_MS, ttlOf, type SessionData, type SessionStore } from './sessions';
 import { devSignIn, memberSignIn, type People, type SignInResult } from './signIn';
 import type { WeatherSource } from './weather';
@@ -117,9 +117,10 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
 
   const sessionCookie = (c: Context, secret: string, data: Pick<SessionData, 'trusted'>, maxAge = ttlOf(data)) =>
     setCookie(c, SESSION_COOKIE, secret, { httpOnly: true, secure: options.secureCookies, sameSite: 'Lax', path: '/', maxAge });
-  /** Someone the member directory no longer has: their sessions end, and their connections close. */
+  /** Someone the member directory no longer has: their sessions and API keys end, and their connections close. */
   const removed = async (personRef: string) => {
     await sessions.removePerson(personRef);
+    await orgs.revokePersonKeys(personRef);
     hub.disconnectWhere((viewer) => viewer.userId === personRef);
   };
   const REMOVED = "You're no longer in the member directory.";
@@ -493,11 +494,12 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
     });
   }
 
-  // Organization admin: site admins see everything; an organization's admins, it and those under it.
+  // API keys: a member's own on this site, and an organization's for its admins to list and revoke.
+  const NO_KEYS = 'API keys need a server with PostgreSQL';
   const integrationAdminPath = '/api/admin/organizations/:id/integration-keys';
   const keyAdmin = async (c: Context<Env>, next: () => Promise<void>) => {
     c.header('Cache-Control', 'no-store');
-    if (!orgs.managesIntegrationKeys) return c.json({ error: 'Integration key management requires PostgreSQL' }, 404);
+    if (!orgs.managesIntegrationKeys) return c.json({ error: NO_KEYS }, 404);
     const orgId = c.req.param('id');
     if (!orgId || !orgs.get(orgId)) return c.json({ error: 'No such organization' }, 404);
     if (!orgs.canEdit(c.get('session').email, orgId)) return c.json({ error: 'Not an admin for this organization' }, 403);
@@ -507,9 +509,9 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
     return c.json({ keys: await orgs.listIntegrationKeys(c.req.param('id')!) });
   });
   const personalKeys = '/api/integration-keys';
-  app.use(personalKeys, async (c, next) => {
+  app.use(`${personalKeys}/*`, async (c, next) => {
     c.header('Cache-Control', 'no-store');
-    if (!orgs.managesIntegrationKeys) return c.json({ error: 'not_found' }, 404);
+    if (!orgs.managesIntegrationKeys) return c.json({ error: NO_KEYS }, 404);
     await next();
   });
   app.get(personalKeys, signedIn, async (c) => {
@@ -517,28 +519,26 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
     return c.json({ keys: await orgs.listIntegrationKeys(orgId, personRef) });
   });
   app.delete(`${personalKeys}/:keyId`, signedIn, async (c) => {
-    c.header('Cache-Control', 'no-store');
-    if (!orgs.managesIntegrationKeys) return c.json({ error: 'not_found' }, 404);
     const { orgId, personRef } = c.get('session');
     if (!(await orgs.revokeIntegrationKey(c.req.param('keyId')!, orgId, personRef))) return c.json({ error: 'No active key' }, 404);
     return c.json({ status: 'ok' });
   });
   app.post(personalKeys, signedIn, bodyLimit({ maxSize: 2048 }), async (c) => {
     const session = c.get('session');
-    if (session.class !== 'member' || session.personRef.startsWith('adhoc:')) return c.json({ error: 'not_eligible' }, 403);
+    if (session.class !== 'member' || session.personRef.startsWith('adhoc:')) return c.json({ error: 'Only members in the directory can have API keys' }, 403);
     if (c.req.header('content-type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json') return c.json({ error: 'Expected JSON' }, 415);
     const input = NewIntegrationKey.safeParse(await c.req.json().catch((err: unknown) => {
       if (!(err instanceof SyntaxError)) throw err;
       return undefined;
     }));
-    if (!input.success) return c.json({ error: 'Provide a key name and scope' }, 400);
+    if (!input.success) return c.json({ error: input.error.issues[0]?.path[0] === 'webhookTarget' ? 'A webhook target ID has only lowercase letters, digits and hyphens' : 'Provide a key name and scope' }, 400);
     const { orgId: organizationId, personRef } = session;
     let found;
     try {
       found = await options.members?.lookup(personRef);
     } catch {
       console.error('integration: member lookup unavailable during key issuance');
-      return c.json({ error: 'directory_unavailable' }, 503);
+      return c.json({ error: "The member directory isn't answering. Try again in a few minutes." }, 503);
     }
     if (!found) return c.json({ error: 'Member is not in the directory' }, 400);
     const { name, scope, webhookTarget } = input.data;
@@ -546,14 +546,16 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
       return c.json({ error: 'That webhook target is not available for this organization' }, 400);
     }
     const { id, token, sha256, signingSecret } = newIntegrationCredential();
-    await orgs.createIntegrationKey({ id, sha256, organizationId, name, personRef, scope, createdBy: session.userId },
+    const created = await orgs.createIntegrationKey({ id, sha256, organizationId, name, personRef, scope, createdBy: session.userId },
       webhookTarget ? { targetId: webhookTarget, secret: signingSecret } : undefined);
+    if (!created) return c.json({ error: `You have ${MAX_KEYS_PER_PERSON} working API keys here, the most allowed. Revoke one first.` }, 409);
     return c.json({ id, token, ...(webhookTarget ? { signingSecret } : {}) }, 201);
   });
   app.delete(`${integrationAdminPath}/:keyId`, signedIn, keyAdmin, async (c) => {
     if (!(await orgs.revokeIntegrationKey(c.req.param('keyId')!, c.req.param('id')!))) return c.json({ error: 'No active key' }, 404);
     return c.json({ status: 'ok' });
   });
+  // Organization admin: site admins see everything; an organization's admins, it and those under it.
   app.get('/api/admin/organizations', signedIn, (c) => {
     const { email } = c.get('session');
     const editable = orgs.editableBy(email);

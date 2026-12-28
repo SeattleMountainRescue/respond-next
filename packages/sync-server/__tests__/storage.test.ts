@@ -124,6 +124,23 @@ describe.each(backends)('%s storage', (_name, makeBackend) => {
     expect((await restarted.read('e1', viewer)).version).toBe(2);
   });
 
+  it('reloads an activity whose commit went through without the server hearing', async () => {
+    const viewer = { userId: 'integration:fixture', tier: 'manage' };
+    let lose = true;
+    const lossy: ActivityStorage = Object.assign(Object.create(storage) as ActivityStorage, {
+      commit: async (...args: Parameters<ActivityStorage['commit']>) => {
+        await storage.commit(...args);
+        if (lose) throw new Error('connection lost');
+      },
+    });
+    const hub = new Hub({ storage: lossy, registry: testRegistry, projector: testProjector, now: () => 1000 });
+    const request = { viewer, create: true, requestId: 'lost-reply', fingerprint: 'original', prepare: () => ({ name: 'addPerson', args: { id: 'new', name: 'New' } }) };
+    await expect(hub.submitIntegration('e1', request)).rejects.toThrow('connection lost');
+    lose = false;
+    expect(await hub.submitIntegration('e1', request)).toEqual({ version: 1 });
+    expect((await hub.read('e1', viewer)).version).toBe(1);
+  });
+
   it('round-trips records, tombstones and the highest mutation id per client', async () => {
     await storage.commit('e1', {
       fromVersion: 0,

@@ -5,7 +5,9 @@ import { Target, type EquipmentRec, type ActivityRec, type ParticipantRec, type 
 import { asActivityViewer, canManage, isSystemViewer } from '../viewer';
 
 export const id = z.string().min(1);
-export const at = z.number().finite();
+/** The furthest a JavaScript date goes, either way: past it, formatting one throws. */
+const MAX_TIME = 8.64e15;
+export const at = z.number().min(-MAX_TIME).max(MAX_TIME);
 export const optionalText = z.string().trim().nullable();
 
 /** Hands out the deterministic ids for the records one mutation creates. */

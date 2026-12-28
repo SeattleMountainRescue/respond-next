@@ -36,7 +36,9 @@ effect on the next API request. The displayed last-used time updates at most
 once every five minutes. A key's access is worked out the way a signed-in
 person's is (`server/src/access.ts`): a grant changed in Respond counts on the
 next request, and a group change counts within the same few minutes it takes
-to reach the screens. A person the directory no longer has gets `401`.
+to reach the screens. If the directory no
+longer has the person, their keys are revoked for good, as their sessions
+are. A person can have ten working keys on a site.
 
 The session-authenticated equivalents are `GET` and `POST
 /api/integration-keys` and `DELETE /api/integration-keys/:keyId`. Send
@@ -46,8 +48,8 @@ an operator-approved target ID, not a URL. The admin equivalents are `GET
 /api/admin/organizations/:id/integration-keys` and `DELETE
 /api/admin/organizations/:id/integration-keys/:keyId`. The GETs return
 `{ keys: [...] }` without secrets. Entries include `id`, `name`, `scope`,
-`createdAt`, `lastUsedAt`, `revokedAt` and `webhookTarget`; admins also see
-the owner's `personRef`. The DELETEs return `200 { status: "ok" }`.
+`createdAt`, `lastUsedAt`, `revokedAt`, `webhookTarget` and the owner's
+`personRef`. The DELETEs return `200 { status: "ok" }`.
 
 ## Reads
 
@@ -67,6 +69,22 @@ Closed activities remain readable. A removed activity returns
 `410 { error: "gone", removedAt }` only if the issuer would otherwise be able
 to see it. Missing or invisible activities return `404`; neither a `404` nor
 absence from the archive proves deletion.
+
+## Identifiers and times
+
+- **`personRef`** names a member: `<provider>:<id>`, for example `kcsara:123`.
+  Yours is shown on the **API keys** page. Everyone on an activity has theirs
+  on their `participant` record. There is no member search in this API, so to
+  add someone else you need to know theirs.
+- **`participantId`** is the `id` of a person's `participant` record on one
+  activity. Read detail and find the record by `personRef`; don't build the
+  ID yourself. Someone who hasn't signed in has none yet: use
+  `addParticipant`, which takes their `personRef` and also updates someone
+  already there.
+- **Times** (`at`, `startTime`, `eta`) are epoch milliseconds. An `at` may be
+  at most two minutes ahead of Respond's clock.
+- Statuses, kinds, modes and the shapes of `location` and `target` are in
+  [schema.ts](../packages/domain/src/schema.ts).
 
 ## Webhooks
 
@@ -143,7 +161,9 @@ with these API-specific adaptations:
   nor one of its partners. The domain still determines who may create or
   edit each kind of activity.
 - **Units:** For `addParticipant`, `setParticipantStatus` and `setUnitStatus`,
-  send `unitId` (defaults to the key's site), not a `unit` object. Respond
+  send `unitId`, not a `unit` object. Without one, `setParticipantStatus`
+  keeps the person under the unit they are with; the others use the key's
+  site. Respond
   uses the names of an existing activity unit first, otherwise the site's
   or a partner's configured names. `setUnitStatus` can also select a
   configured operational unit. The domain still decides who may act and
@@ -158,6 +178,32 @@ committed request key for different input gives `409 idempotency_conflict`.
 Rejected writes are not reserved. After a lost response or a server error,
 retry with the **same body and `Idempotency-Key`**. If you read again and
 change the intent, body or version, use a **new request key**.
+
+### Examples
+
+Create a mission (`POST /api/integration/v1/activities`). This needs a person
+who may create missions:
+
+```json
+{ "args": {
+  "kind": "mission", "idNumber": "26-0123", "title": "Lost hiker, Mailbox Peak", "description": "",
+  "location": { "title": "Mailbox Peak trailhead", "lat": 47.4669, "lon": -121.6747, "address": null },
+  "mapId": "", "startTime": 1798491600000, "mode": "full", "standbyOnly": false, "externalRef": "my-app-42" } }
+```
+
+Sign a person in (`POST /api/integration/v1/activities/:id/changes`):
+
+```json
+{ "expectedVersion": 7, "operations": [{ "name": "addParticipant", "args": {
+  "personRef": "kcsara:123", "firstname": "Avery", "lastname": "Lindqvist", "status": "responding", "at": 1798491900000 } }] }
+```
+
+Change their status (same address):
+
+```json
+{ "expectedVersion": 8, "operations": [{ "name": "setParticipantStatus", "args": {
+  "participantId": "<id of their participant record>", "status": "staging", "at": 1798495200000 } }] }
+```
 
 ## Errors
 
@@ -182,12 +228,10 @@ Branch on the code, not the message.
 
 There is no retry needed for a `200`, `201` or `304`. Errors outside the
 activity routes (for example, an unknown hostname) may not use these codes.
-The session-based key management routes can also return `403 not_eligible`
-when the caller is not eligible to issue a key, or `503 directory_unavailable`
-for a failed directory lookup. Other failures on those routes use human-readable
-errors (or `not_found` when personal key management is disabled): fix invalid
-input (`400`/`415`) or an oversized body (`413`), sign in for `401`, and check
-access or the target resource for `403`/`404`. Key issuance is not an
+The session-based key management routes answer with a sentence to show the
+person, not a code: `400` or `415` for invalid input, `403` when they can't
+have a key, `404` without PostgreSQL or for a key that isn't active, `409` at
+ten working keys, and `503` when the directory isn't answering. Key issuance is not an
 idempotent activity write; if the response was lost, list your keys and
 revoke any key whose secret you could not save before issuing another.
 

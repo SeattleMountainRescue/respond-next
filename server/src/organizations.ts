@@ -63,6 +63,9 @@ export const hostnameOf = (host: string | undefined): string => (host ?? '').rep
 
 export type SaveResult<T = Organization> = { ok: true; saved: T } | { ok: false; status: 400 | 403 | 404; error: string };
 
+/** How many working API keys someone may have on a site: every one with a webhook adds to each commit. */
+export const MAX_KEYS_PER_PERSON = 10;
+
 export interface StoreOptions {
   /** Site admins from the environment (SITE_ADMINS), beside those stored. */
   envAdmins?: string[];
@@ -187,9 +190,13 @@ export class OrganizationStore {
   }
 
   async createIntegrationKey(key: { id: string; organizationId: string; sha256: string; personRef: string; name: string; createdBy: string; scope: 'read' | 'write' },
-    webhook?: { targetId: string; secret: string }) {
+    webhook?: { targetId: string; secret: string }): Promise<boolean> {
     if (!this.pool) throw new Error('Integration key management requires PostgreSQL');
+    let created = false;
     await this.transaction(async (db) => {
+      await db.query('SELECT 1 FROM organizations WHERE id = $1 FOR UPDATE', [key.organizationId]);
+      const held = await db.query('SELECT 1 FROM integration_keys WHERE organization_id = $1 AND person_ref = $2 AND revoked_at IS NULL', [key.organizationId, key.personRef]);
+      if (held.rows.length >= MAX_KEYS_PER_PERSON) return;
       await db.query(
         'INSERT INTO integration_keys (id, organization_id, sha256, person_ref, name, created_by, scope) VALUES ($1, $2, $3, $4, $5, $6, $7)',
         [key.id, key.organizationId, key.sha256, key.personRef, key.name, key.createdBy, key.scope],
@@ -198,7 +205,9 @@ export class OrganizationStore {
         'INSERT INTO integration_webhooks (key_id, target_id, signing_secret) VALUES ($1, $2, $3)',
         [key.id, webhook.targetId, this.secrets.encrypt(webhook.secret)],
       );
+      created = true;
     });
+    return created;
   }
 
   async markIntegrationKeyUsed(id: string, organizationId: string) {
@@ -224,6 +233,15 @@ export class OrganizationStore {
     return revoked;
   }
 
+  /** Every key of theirs, on every site: the member directory no longer has them. */
+  async revokePersonKeys(personRef: string) {
+    if (!this.pool) return;
+    await this.transaction(async (db) => {
+      const { rows } = await db.query<{ id: string }>('UPDATE integration_keys SET revoked_at = now() WHERE person_ref = $1 AND revoked_at IS NULL RETURNING id', [personRef]);
+      if (rows.length) await db.query('DELETE FROM integration_webhooks WHERE key_id = ANY($1)', [rows.map((r) => r.id)]);
+    });
+  }
+
   openWebhookSecret(sealed: string): string {
     return this.secrets.decrypt(sealed);
   }
@@ -233,8 +251,10 @@ export class OrganizationStore {
     const { rows } = await this.pool.query<WebhookJob>(`
       WITH ready AS (
         SELECT j.key_id, j.activity_id FROM integration_webhook_jobs j
+        JOIN integration_webhooks h ON h.key_id = j.key_id
+        JOIN integration_keys k ON k.id = j.key_id AND k.revoked_at IS NULL
         WHERE j.ready_at <= now()
-        ORDER BY j.ready_at LIMIT 16 FOR UPDATE SKIP LOCKED
+        ORDER BY j.ready_at LIMIT 16 FOR UPDATE OF j SKIP LOCKED
       )
       UPDATE integration_webhook_jobs j SET attempts = j.attempts + 1, ready_at = now() + interval '1 minute'
       FROM ready r, integration_webhooks h, integration_keys k
@@ -605,6 +625,8 @@ export class OrganizationStore {
     await this.transaction(async (db) => {
       // Holds off a key being issued meanwhile, whose webhook would outlive the organization.
       await db.query('SELECT 1 FROM organizations WHERE id = $1 FOR UPDATE', [id]);
+      // Keys before their webhooks, the order revoking one takes them in.
+      await db.query('SELECT 1 FROM integration_keys WHERE organization_id = $1 FOR UPDATE', [id]);
       await db.query('DELETE FROM integration_webhooks WHERE key_id IN (SELECT id FROM integration_keys WHERE organization_id = $1)', [id]);
       await db.query('DELETE FROM organizations WHERE id = $1', [id]);
     });

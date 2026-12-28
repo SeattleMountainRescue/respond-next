@@ -185,7 +185,7 @@ export class PostgresStorage implements ActivityStorage {
     return res.rows.map((r) => r.entry).reverse();
   }
 
-  async integrationReceipt(activityId: string, clientId: string): Promise<LogEntry | undefined> {
+  async lastEntry(activityId: string, clientId: string): Promise<LogEntry | undefined> {
     const res = await this.pool.query<{ entry: LogEntry }>('SELECT entry FROM mutation_log WHERE activity_id = $1 AND client_id = $2 ORDER BY mutation_id DESC LIMIT 1', [activityId, clientId]);
     return res.rows[0]?.entry;
   }

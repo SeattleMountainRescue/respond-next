@@ -1,7 +1,6 @@
 import { lazy, Suspense } from 'react';
 import { Route, Switch } from 'wouter';
 import { RespondRoutes, Home } from '../sections/respond';
-import { ApiKeys } from './ApiKeys';
 import { ToolbarPage } from './ToolbarPage';
 
 // Respond is what most people open, so it loads with the shell, as in the legacy app; the rest load
@@ -9,6 +8,7 @@ import { ToolbarPage } from './ToolbarPage';
 const OpsRoutes = lazy(() => import('../sections/ops').then((m) => ({ default: m.OpsRoutes })));
 const ReportRoutes = lazy(() => import('../sections/reports').then((m) => ({ default: m.ReportRoutes })));
 const AdminRoutes = lazy(() => import('../sections/admin').then((m) => ({ default: m.AdminRoutes })));
+const ApiKeys = lazy(() => import('./ApiKeys').then((m) => ({ default: m.ApiKeys })));
 
 // Under the toolbar, so the page frame stays put while a section's code loads.
 const loading = (
@@ -23,7 +23,11 @@ export function AppRoutes() {
   return (
     <Switch>
       <Route path="/" component={Home} />
-      <Route path="/api-keys" component={ApiKeys} />
+      <Route path="/api-keys">
+        <Suspense fallback={loading}>
+          <ApiKeys />
+        </Suspense>
+      </Route>
       <Route path="/mission" nest>
         <RespondRoutes type="missions" />
       </Route>

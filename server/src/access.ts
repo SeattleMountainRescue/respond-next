@@ -77,13 +77,13 @@ export function tierOn(access: Access, activityId: string): Tier {
 }
 
 /** Someone and what they may do now: a browser session's person, or an API key's. */
-export type Signed = Pick<SessionData, 'userId' | 'personRef' | 'name' | 'class' | 'orgId'> & Access;
+export type ActingPerson = Pick<SessionData, 'userId' | 'personRef' | 'name' | 'class' | 'orgId'> & Access;
 
 /** Who someone is, on the site they signed in on: which decides the activities they see. */
-export const viewerOf = (signed: Signed): ActivityViewer => ({ ...viewerOfSession(signed), siteId: signed.orgId });
+export const viewerOf = (signed: ActingPerson): ActivityViewer => ({ ...viewerOfSession(signed), siteId: signed.orgId });
 
 /** Who someone is on one activity: as signed in, unless they have a grant there. */
-export function viewerOn(signed: Signed, activityId: string): ActivityViewer {
+export function viewerOn(signed: ActingPerson, activityId: string): ActivityViewer {
   const viewer = viewerOf(signed);
   const tier = tierOn(signed, activityOfScope(activityId));
   return tier === viewer.tier ? viewer : { ...viewer, tier };

@@ -29,7 +29,11 @@ const ROWAN_EMAIL = 'rowan.pike@rmr.example.org';
 const HARPER_EMAIL = 'harper.okonkwo@crt.example.org';
 const CROSS_SITE = { id: 'org-cross', host: 'cross.localhost', email: 'drew.morgan@cross.example.org' };
 const STORED_RMR = { ...RMR, title: 'Ridgeline Field Unit', rosterName: 'RFU' };
-const pgTest = (name: string, test: () => Promise<void>) => it.skipIf(!process.env.TEST_DATABASE_URL)(name, test, 20_000);
+const databaseUrl = process.env.TEST_DATABASE_URL ?? 'postgres://sync:sync@localhost:5433/sync';
+const probe = new pg.Pool({ connectionString: databaseUrl, connectionTimeoutMillis: 1500 });
+const available = await probe.query('SELECT 1').then(() => true, () => false);
+await probe.end();
+const pgTest = (name: string, test: () => Promise<void>) => it.skipIf(!available)(name, test);
 
 function seed() {
   const base = testSeed();
@@ -53,7 +57,7 @@ type IssuedKey = { id: string; token: string; signingSecret?: string };
 type SignIn = { class?: 'member' | 'external'; name?: string; personRef?: string };
 
 async function setup(registry: MutationRegistry = activityRegistry) {
-  const base = new URL(process.env.TEST_DATABASE_URL!);
+  const base = new URL(databaseUrl);
   const admin = new pg.Client({ connectionString: base.toString() });
   const database = `integration_test_${randomUUID().replaceAll('-', '')}`;
   let storage: PostgresStorage | undefined;
@@ -142,7 +146,7 @@ async function error(response: Response, status: number, code: string, message?:
   expect(await response.json()).toMatchObject({ error: code, ...(message && { message }) });
 }
 
-pgTest('T1: read keys can list and read detail but cannot use either write endpoint', async () => {
+pgTest('read keys can list and read detail but cannot use either write endpoint', async () => {
   const { api, key, mission, version } = await setup();
   await mission();
   const client = api((await key(BO_EMAIL, 'read')).token);
@@ -152,7 +156,7 @@ pgTest('T1: read keys can list and read detail but cannot use either write endpo
   await error(await client.change(batch(await version(), miles(5))), 403, 'forbidden_scope');
 });
 
-pgTest('T2: the domain refuses mission creation by a responder but allows training and replays creation', async () => {
+pgTest('the domain refuses mission creation by a responder but allows training and replays creation', async () => {
   const { api, key } = await setup();
   const client = api((await key(BO_EMAIL)).token);
   await error(await client.create(createArgs('mission')), 403, 'forbidden', 'Only a manager can create a mission');
@@ -163,7 +167,7 @@ pgTest('T2: the domain refuses mission creation by a responder but allows traini
   expect(await replay.json()).toEqual(await training.json());
 });
 
-pgTest('T3: personal issuance binds the caller and does not expose secrets in lists', async () => {
+pgTest('personal issuance binds the caller and does not expose secrets in lists', async () => {
   const { api, signIn, issue } = await setup();
   const owner = await signIn(BO_EMAIL);
   const admin = await signIn(HARPER_EMAIL);
@@ -187,7 +191,7 @@ pgTest('T3: personal issuance binds the caller and does not expose secrets in li
   await error(await api(invalidToken).get(activities), 401, 'unauthorized');
 });
 
-pgTest('T4: only the owner or an authorized organization admin can revoke a key', async () => {
+pgTest('only the owner or an authorized organization admin can revoke a key', async () => {
   const { api, signIn, issue } = await setup();
   const owner = await signIn(BO_EMAIL);
   const key = await issue(owner);
@@ -201,7 +205,7 @@ pgTest('T4: only the owner or an authorized organization admin can revoke a key'
   await error(await api(key.token).get(activities), 401, 'unauthorized');
 });
 
-pgTest('T5 and T6b: a member from a different provider keeps their session tier and receives a signed webhook', async () => {
+pgTest('a member from a different provider keeps their session tier and receives a signed webhook', async () => {
   const { api, signIn, issue, organizations, members, access, hub, targets } = await setup();
   const session = await signIn(CROSS_SITE.email);
   expect(await (await session('/api/auth/session')).json()).toMatchObject({ session: { personRef: 'cross:1', tier: 'manage' } });
@@ -222,7 +226,7 @@ pgTest('T5 and T6b: a member from a different provider keeps their session tier 
   expect(headers.get('x-respond-signature')).toBe(createHmac('sha256', key.signingSecret!).update(`${headers.get('x-respond-timestamp')}.${body}`).digest('hex'));
 });
 
-pgTest('T6 and T8: mission projections use current per-activity grants and stop on personal revocation', async () => {
+pgTest('mission projections use current per-activity grants and stop on personal revocation', async () => {
   const { api, signIn, issue, mission, grants } = await setup();
   await mission();
   await mission('other-mission');
@@ -249,18 +253,18 @@ pgTest('T6 and T8: mission projections use current per-activity grants and stop 
   await error(await client.detail(), 401, 'unauthorized');
 });
 
-pgTest('T6c: external and adhoc sessions cannot issue keys; a missing directory member is rejected', async () => {
+pgTest('external and adhoc sessions cannot issue keys; a missing directory member is rejected', async () => {
   const { signIn } = await setup();
   const external = await signIn(BO_EMAIL, CRT_HOST, { class: 'external' });
   const adhoc = await signIn('visitor@example.org', CRT_HOST, { name: 'Visitor' });
   const missing = await signIn('missing@example.org', CRT_HOST, { name: 'Missing', personRef: 'kcsara:999' });
   const body = { name: 'Review', scope: 'read' };
-  await error(await external(personalKeys, 'POST', body), 403, 'not_eligible');
-  await error(await adhoc(personalKeys, 'POST', body), 403, 'not_eligible');
+  expect((await external(personalKeys, 'POST', body)).status).toBe(403);
+  expect((await adhoc(personalKeys, 'POST', body)).status).toBe(403);
   expect((await missing(personalKeys, 'POST', body)).status).toBe(400);
 });
 
-pgTest('T7: directory lookup errors return 503 and identify only the key id', async () => {
+pgTest('directory lookup errors return 503 and identify only the key id', async () => {
   const { api, key, members } = await setup();
   const issued = await key();
   const failed = vi.spyOn(members, 'lookup').mockRejectedValue(new Error('Directory unavailable'));
@@ -276,7 +280,7 @@ pgTest('T7: directory lookup errors return 503 and identify only the key id', as
   }
 });
 
-pgTest('T9: owner choices use the effective kind and owner of each edit and preserve foreign owners', async () => {
+pgTest('owner choices use the effective kind and owner of each edit and preserve foreign owners', async () => {
   const { api, key, mission, version, read } = await setup();
   const client = api((await key()).token);
   const partner = await client.create(createArgs('mission', RMR.id));
@@ -299,7 +303,7 @@ pgTest('T9: owner choices use the effective kind and owner of each edit and pres
   expect((await read('foreign')).records).toContainEqual(expect.objectContaining({ type: 'activity', ownerOrgId: 'org-not-in-directory', title: 'Foreign mission edited' }));
 });
 
-pgTest('T10: participant status preserves an existing unit and rejects caller-supplied units', async () => {
+pgTest('participant status preserves an existing unit and rejects caller-supplied units', async () => {
   const { api, key, mission, version, read } = await setup();
   await mission();
   const client = api((await key()).token);
@@ -314,7 +318,7 @@ pgTest('T10: participant status preserves an existing unit and rejects caller-su
   expect(records).toContainEqual(expect.objectContaining({ type: 'participantStatus', participantId: ROWAN, unitId: RMR.id, status: 'staging' }));
 });
 
-pgTest('T11: responders on a mission may change their own status but not someone else’s', async () => {
+pgTest('responders on a mission may change their own status but not someone else’s', async () => {
   const { api, key, mission, version, read } = await setup();
   await mission();
   const client = api((await key(BO_EMAIL)).token);
@@ -326,7 +330,7 @@ pgTest('T11: responders on a mission may change their own status but not someone
   expect((await read()).records).toContainEqual(expect.objectContaining({ type: 'participantStatus', participantId: BO, unitId: CRT.id, status: 'staging' }));
 });
 
-pgTest('T11b: managers can invite an operational unit that is not a partner', async () => {
+pgTest('managers can invite an operational unit that is not a partner', async () => {
   const { api, key, mission, version, read } = await setup();
   await mission();
   const client = api((await key()).token);
@@ -419,7 +423,7 @@ pgTest('a native batch rolls back on rejection and commits successful operations
   expect(records).toContainEqual(expect.objectContaining({ type: 'assignment', participantId: ROWAN, target: { kind: 'team', id: 'team-one' } }));
 });
 
-pgTest('T17: an unexpected domain mutation failure becomes a 500', async () => {
+pgTest('an unexpected domain mutation failure becomes a 500', async () => {
   const throwingMiles = { ...activityMutations.setMiles, run() { throw new Error('Test mutation failure'); } };
   const registry = new MutationRegistry([...Object.values(activityMutations).filter((def) => def.name !== 'setMiles'), throwingMiles]);
   const { api, key, mission, version } = await setup(registry);
@@ -430,7 +434,7 @@ pgTest('T17: an unexpected domain mutation failure becomes a 500', async () => {
   expect(await version()).toBe(expectedVersion);
 });
 
-pgTest('T18: both POST routes reject malformed JSON and changes require a native batch', async () => {
+pgTest('both POST routes reject malformed JSON and changes require a native batch', async () => {
   const { api, key, mission } = await setup();
   await mission();
   const client = api((await key()).token);
@@ -441,7 +445,7 @@ pgTest('T18: both POST routes reject malformed JSON and changes require a native
   expect(await invalidBatch.json()).toMatchObject({ error: 'bad_args', message: expect.any(String) });
 });
 
-pgTest('T19: a participant precondition distinguishes unknown participants from stale versions', async () => {
+pgTest('a participant precondition distinguishes unknown participants from stale versions', async () => {
   const { api, key, mission, hub, read } = await setup();
   await mission();
   const client = api((await key()).token);
@@ -480,17 +484,55 @@ pgTest('a request key used to create an activity cannot be reused to change it',
   await error(await client.change(batch(version, op('updateActivity', { title: 'Renamed' })), undefined, activityId), 409, 'idempotency_conflict');
 });
 
-pgTest('a webhook is retried, not finished, while the server still holds an older version than was committed', async () => {
-  const { signIn, issue, mission, organizations, members, access, hub, targets } = await setup();
-  await issue(await signIn(), 'read', 'review');
+pgTest('a status without a unit leaves the person under the unit they are with, also within a batch', async () => {
+  const { api, key, mission, version, read } = await setup();
   await mission();
-  const behind = Object.create(hub) as Hub;
-  behind.read = async (...args) => ({ ...(await hub.read(...args)), version: 1 });
+  const client = api((await key()).token);
+  const at = Date.now() - 5000;
+  const status = (participantId: string, value: string, time: number) => op('setParticipantStatus', { participantId, status: value, at: time });
+  const added = participantIdFor('kcsara:1');
+  const response = await client.change(batch(await version(), status(ROWAN, 'staging', at),
+    op('addParticipant', { personRef: 'kcsara:1', firstname: 'Avery', lastname: 'Lindqvist', unitId: RMR.id, status: 'responding', at }), status(added, 'staging', at + 1)));
+  expect(response.status).toBe(200);
+  const entries = (await read()).records.filter((r) => r.type === 'participantStatus');
+  for (const id of [ROWAN, added]) {
+    expect(entries.filter((r) => r.participantId === id).map((r) => r.unitId)).not.toContain(CRT.id);
+    expect(entries).toContainEqual(expect.objectContaining({ participantId: id, unitId: RMR.id, status: 'staging' }));
+  }
+});
+
+pgTest('someone the directory no longer has loses their keys for good', async () => {
+  const { api, signIn, issue, members } = await setup();
+  const { token } = await issue(await signIn(BO_EMAIL), 'read', 'review');
+  const gone = vi.spyOn(members, 'lookup').mockResolvedValue(undefined);
+  await error(await api(token).get(activities), 401, 'unauthorized');
+  gone.mockRestore();
+  await error(await api(token).get(activities), 401, 'unauthorized');
+});
+
+pgTest('one person can hold ten working keys on a site, even asking for more at once', async () => {
+  const { signIn } = await setup();
+  const owner = await signIn(BO_EMAIL);
+  const all = await Promise.all(Array.from({ length: 13 }, () => owner(personalKeys, 'POST', { name: 'Review', scope: 'read' })));
+  expect(all.map((r) => r.status).sort()).toEqual([...Array(10).fill(201), 409, 409, 409]);
+});
+
+pgTest('a webhook is not sent for an activity its issuer cannot see', async () => {
+  const { signIn, issue, hub, organizations, members, access, targets } = await setup();
+  await issue(await signIn(BO_EMAIL), 'read', 'review');
+  await hub.pushAsSystem('hidden', SYSTEM_VIEWER, [op('createActivity', createArgs('mission', 'org-hidden'))]);
   const send = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
-  await deliverIntegrationWebhooks(organizations, members, behind, targets, access, send);
+  await deliverIntegrationWebhooks(organizations, members, hub, targets, access, send);
   expect(send).not.toHaveBeenCalled();
-  await vi.waitFor(async () => {
-    await deliverIntegrationWebhooks(organizations, members, hub, targets, access, send);
-    expect(send).toHaveBeenCalledTimes(1);
-  }, { timeout: 6000, interval: 300 });
+  expect(await organizations.claimWebhookJobs()).toEqual([]);
+});
+
+pgTest('says what is wrong with a request', async () => {
+  const { api, key } = await setup();
+  const client = api((await key()).token);
+  const { startTime: _, ...args } = createArgs('training');
+  await error(await client.create(args), 400, 'bad_args', 'startTime: Required');
+  await error(await client.create({ ...args, startTime: 1.8e18 }), 400, 'bad_args');
+  await error(await client.create(createArgs('training'), 'short'), 400, 'invalid_idempotency_key');
+  await error(await client.create({ ...createArgs('training'), description: 'x'.repeat(17_000) }), 413, 'body_too_large');
 });

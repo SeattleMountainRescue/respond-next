@@ -75,7 +75,8 @@ Commands with `node deploy.mjs` or `node hydra.mjs` run in the `../vm` repo (see
    VM, with `DATABASE_URL`.
 2. **Configuration**, on the VM: `/srv/kcsara/apps/respond/config/app.env`, from `deploy/app.env.example`:
    `SECRETS_KEY` (`openssl rand -base64 32`; it encrypts the providers' client secrets in the database, so back it
-   up) and `SITE_ADMINS`. `NODE_ENV=production` (in `deploy/compose.yaml`) makes cookies Secure and sign-in callbacks
+   up) and `SITE_ADMINS`. `INTEGRATION_WEBHOOK_TARGETS` is only for the integration API's webhooks
+   (docs/integration-api.md). `NODE_ENV=production` (in `deploy/compose.yaml`) makes cookies Secure and sign-in callbacks
    https.
 3. **Hydra client** for member lookups through cedar:
    `node hydra.mjs create oauth2-client --name Respond --grant-type client_credentials --scope members.read,d4h:members.read --format json`.

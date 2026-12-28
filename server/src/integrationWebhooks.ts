@@ -12,15 +12,16 @@ const Target = z.object({
   url: z.string().url().refine((input) => {
     const url = new URL(input);
     return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash;
-  }),
+  }, 'must be https, without credentials, a query or a fragment'),
 }).strict();
 
 export function webhookTargets(raw?: string) {
   if (!raw) return new Map<string, z.infer<typeof Target>>();
   try {
     return new Map(Object.entries(z.record(z.string().regex(/^[a-z0-9-]{1,64}$/), Target).parse(JSON.parse(raw))));
-  } catch {
-    throw new Error('Invalid INTEGRATION_WEBHOOK_TARGETS configuration');
+  } catch (err) {
+    const issue = err instanceof z.ZodError ? err.issues[0] : undefined;
+    throw new Error(`INTEGRATION_WEBHOOK_TARGETS: ${issue ? `${issue.path.join('.')}: ${issue.message}` : 'not valid JSON'}`);
   }
 }
 
@@ -35,13 +36,11 @@ export async function deliverIntegrationWebhooks(
     const jobs = await organizations.claimWebhookJobs();
     await Promise.all(jobs.map(async (job) => {
       try {
-        const session = await integrationSession({ members }, access, job);
+        const session = await integrationSession(organizations, { members }, access, job);
         if (session) {
           const target = targets.get(job.targetId);
           if (!target || target.organizationId !== job.organizationId) throw new Error('Webhook target is not configured for the organization');
           const current = await hub.read(job.activityId, viewerOn(session, job.activityId));
-          // A commit whose acknowledgement was lost leaves this server a version behind until it reloads.
-          if (current.version > 0 && current.version < Number(job.version)) throw new Error('The activity is behind the queued version');
           if (current.version > 0 && current.view !== HIDDEN_VIEW && await organizations.integrationKey(job.keyId, job.organizationId)) {
             const body = JSON.stringify({ activityId: job.activityId, version: current.version, changedAt: Number(job.changedAt) });
             const timestamp = String(Math.floor(Date.now() / 1000));
@@ -59,7 +58,7 @@ export async function deliverIntegrationWebhooks(
         }
         await organizations.finishWebhookJob(job);
       } catch (err) {
-        console.error('integration webhook: delivery failed', job.keyId, job.activityId, err instanceof Error ? err.name : 'Unknown error');
+        console.error('integration webhook: delivery failed', job.keyId, job.activityId, err instanceof Error ? err.message : 'Unknown error');
         await organizations.retryWebhookJob(job);
       }
     }));
